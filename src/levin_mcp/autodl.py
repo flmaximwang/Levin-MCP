@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -337,8 +338,9 @@ class AutoDLClient:
         return []
 
     def get_snapshot(self, instance_uuid: str) -> dict[str, Any]:
-        """Call ``GET /api/v1/dev/instance/pro/snapshot``."""
-        resp = self._request("GET", "/api/v1/dev/instance/pro/snapshot", {"instance_uuid": instance_uuid})
+        """Call ``GET /api/v1/dev/instance/pro/snapshot?instance_uuid=...``."""
+        query = urllib.parse.urlencode({"instance_uuid": instance_uuid})
+        resp = self._request("GET", f"/api/v1/dev/instance/pro/snapshot?{query}")
         data = resp.get("data")
         return data if isinstance(data, dict) else {}
 
@@ -683,6 +685,7 @@ def deploy_to_autodl(config: AutoDLDeployConfig) -> int:
         env_root=config.env_root,
         model_cache_root=config.model_cache_root,
         archive_remote_path=remote_archive,
+        uv_cache_dir=f"{config.env_root.rstrip('/')}/.uv-cache",
     )
     print(f"[2/4] Installing runtime & starting mcp-proxy on {target.host}:{port}...", flush=True)
     install_cmd = build_autodl_ssh_exec_command(target, "bash -s", ssh_key=config.ssh_key)

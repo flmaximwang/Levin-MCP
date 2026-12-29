@@ -281,6 +281,7 @@ def build_remote_install_script(
     env_root: str = "$HOME/.levin/plugins/envs",
     model_cache_root: str = "$HOME/.levin/plugins/models",
     archive_remote_path: str | None = None,
+    uv_cache_dir: str | None = None,
 ) -> str:
     """Generate the bash script run over SSH to install the plugin runtime and start mcp-proxy.
 
@@ -302,6 +303,7 @@ def build_remote_install_script(
     entry_q = shlex.quote(entry)
     workspace_q = shlex.quote(config.workspace_dir)
     archive_expr = shlex.quote(archive_remote_path) if archive_remote_path else '"/content/${PLUGIN_ID}-release.tar.gz"'
+    uv_cache_line = f'export UV_CACHE_DIR={shlex.quote(uv_cache_dir)}\nmkdir -p "$UV_CACHE_DIR"\n' if uv_cache_dir else ""
 
     return f"""set -euo pipefail
 PLUGIN_ID={plugin_q}
@@ -332,7 +334,16 @@ fi
 REL="$PLUGIN_BASE/releases/${{REL_HASH}}"
 tar -xzf "$ARCHIVE" -C "$PLUGIN_BASE/releases/"
 
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:/root/miniconda3/bin:/opt/conda/bin:/usr/local/bin:$PATH"
+{uv_cache_line}if ! command -v uv >/dev/null 2>&1; then
+  echo "uv not found; installing uv..."
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -m pip install --no-cache-dir -U uv || curl -LsSf https://astral.sh/uv/install.sh | sh
+  else
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+  fi
+  export PATH="$HOME/.local/bin:/root/miniconda3/bin:/opt/conda/bin:/usr/local/bin:$PATH"
+fi
 if ! command -v mcp-proxy >/dev/null 2>&1; then
   uv tool install 'mcp-proxy>=0.15.3'
 fi

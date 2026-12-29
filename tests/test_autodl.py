@@ -93,10 +93,14 @@ class AutoDLHelpersTests(unittest.TestCase):
             env_root=DEFAULT_AUTODL_ENV_ROOT,
             model_cache_root=DEFAULT_AUTODL_MODEL_CACHE_ROOT,
             archive_remote_path="/root/autodl-tmp/levin-envs/.staging/protenix-v2-release.tar.gz",
+            uv_cache_dir="/root/autodl-tmp/levin-envs/.uv-cache",
         )
         self.assertIn('PLUGIN_BASE="/root/autodl-tmp/levin-envs/', script)
         self.assertIn('MODEL_CACHE="/root/autodl-tmp/levin-models/', script)
         self.assertIn("/root/autodl-tmp/levin-envs/.staging/protenix-v2-release.tar.gz", script)
+        self.assertIn("export UV_CACHE_DIR=/root/autodl-tmp/levin-envs/.uv-cache", script)
+        self.assertIn("if ! command -v uv >/dev/null 2>&1; then", script)
+        self.assertIn("python3 -m pip install --no-cache-dir -U uv", script)
 
     def test_cli_normalize_keeps_autodl_subcommand(self) -> None:
         self.assertEqual(cli.normalize_argv(["autodl", "status"]), ["autodl", "status"])
@@ -152,7 +156,7 @@ class AutoDLHelpersTests(unittest.TestCase):
         with self.assertRaises(AutoDLError):
             client.create_instance(gpu_spec_uuid="pro6000-p")
 
-    def test_client_get_snapshot_uses_get_method(self) -> None:
+    def test_client_get_snapshot_uses_get_query_param(self) -> None:
         client = AutoDLClient("tok")
         with mock.patch.object(
             client,
@@ -160,7 +164,7 @@ class AutoDLHelpersTests(unittest.TestCase):
             return_value={"code": "Success", "data": {"status": "running"}},
         ) as mocked:
             snap = client.get_snapshot("pro-abc")
-        mocked.assert_called_once_with("GET", "/api/v1/dev/instance/pro/snapshot", {"instance_uuid": "pro-abc"})
+        mocked.assert_called_once_with("GET", "/api/v1/dev/instance/pro/snapshot?instance_uuid=pro-abc")
         self.assertEqual(snap["status"], "running")
 
     def test_cli_autodl_specs_outputs_verified_base_image(self) -> None:
