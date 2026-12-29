@@ -395,7 +395,56 @@ if [ -z "$PLUGIN_VERSION" ]; then
   PLUGIN_VERSION=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$META_JSON")
 fi
 
-echo "[install 3/5] Creating virtualenv (python $PY_VER) and installing dependencies..."
+echo "[install 3/5] Checking GPU/CUDA compatibility and creating virtualenv (python $PY_VER)..."
+python3 - "$META_JSON" <<'PYEOF'
+import json, re, shutil, subprocess, sys
+
+meta = json.loads(sys.argv[1])
+pkgs = [str(p) for p in (meta.get("packages") or [])]
+
+def _ver_tuple(raw: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\\d+", raw)]
+    return tuple(nums[:2]) if nums else ()
+
+if shutil.which("nvidia-smi") is None:
+    print("[gpu] nvidia-smi not found (CPU-only runtime).")
+    sys.exit(0)
+
+try:
+    banner = subprocess.check_output(["nvidia-smi"], text=True, stderr=subprocess.DEVNULL, timeout=10)
+    m = re.search(r"CUDA Version:\\s*([0-9]+(?:\\.[0-9]+)?)", banner)
+    driver_cuda = m.group(1) if m else ""
+    rows = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+    ).strip().splitlines()
+except Exception as exc:
+    print(f"[gpu] warning: unable to query nvidia-smi ({{exc}})")
+    sys.exit(0)
+
+driver_ver = _ver_tuple(driver_cuda)
+torch_pkg = next((p for p in pkgs if re.match(r"^torch($|[=<>!~\\[])", p, re.I)), "")
+torch_ver_m = re.search(r"==\\s*([0-9]+\\.[0-9]+)", torch_pkg)
+torch_ver = _ver_tuple(torch_ver_m.group(1)) if torch_ver_m else ()
+
+for row in rows:
+    parts = [c.strip() for c in row.split(",")]
+    if len(parts) < 3:
+        continue
+    name, mem, cc = parts[0], parts[1], parts[2]
+    print(f"[gpu] {{name}} | {{mem}} | compute_cap={{cc}} | driver_cuda={{driver_cuda or 'unknown'}}")
+    cc_ver = _ver_tuple(cc)
+    if cc_ver >= (12, 0):
+        if driver_ver and driver_ver < (12, 8):
+            print(f"[gpu] WARNING: {{name}} (sm_120) typically requires CUDA 12.8+ driver, detected {{driver_cuda}}.")
+        if torch_ver and torch_ver < (2, 7):
+            print(f"[gpu] WARNING: {{name}} (sm_120) may lack kernels in pinned {{torch_pkg!r}} (prefer torch>=2.7+cu128).")
+    elif cc_ver >= (8, 0) and driver_ver and driver_ver < (11, 1):
+        print(f"[gpu] WARNING: {{name}} (compute_cap={{cc}}) requires CUDA 11.1+ driver, detected {{driver_cuda}}.")
+PYEOF
+
 if [ ! -x "$PY" ]; then
   uv venv {venv_flags}--python "$PY_VER" "$PLUGIN_BASE/venv"
 fi

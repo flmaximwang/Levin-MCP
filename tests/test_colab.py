@@ -136,6 +136,9 @@ class ColabHelpersTests(unittest.TestCase):
         self.assertIn("mcp/molprobity/server.py", script)
         self.assertIn("next(iter(runtimes.items()))", script)
         self.assertIn("--allowed-host 127.0.0.1:*", script)
+        self.assertIn("nvidia-smi --query-gpu=name,memory.total,compute_cap", script.replace('", "', " "))
+        self.assertIn("CUDA Version:", script)
+        self.assertIn("sm_120", script)
 
     def test_format_download_progress_includes_bytes_speed_eta_and_file(self) -> None:
         from levin_mcp.colab import format_download_progress
