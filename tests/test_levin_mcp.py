@@ -470,7 +470,7 @@ class DeploymentArtifactsTests(unittest.TestCase):
         for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
             self.assertIn(var, text)
         # Ensure no machine-specific home path or Tailscale CGNAT IP leaked
-        self.assertNotIn("/home/user", text)
+        self.assertIsNone(re.search(r"/home/[a-zA-Z0-9._-]+", text))
         self.assertIsNone(re.search(r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b", text))
 
     def test_generate_env_script_dry_run_and_write(self) -> None:

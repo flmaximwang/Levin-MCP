@@ -36,7 +36,7 @@ CLI 参数 > 环境变量 (LEVIN_MCP_*) > ~/.config/levin-mcp/config.toml > 内�
 
 | 变量 | 说明 |
 | :--- | :--- |
-| `LEVIN_MCP_HOST` | 远程服务器 IP 或主机名（如局域网示例 `192.0.2.1`） |
+| `LEVIN_MCP_HOST` | 远程服务器 IP 或主机名（如示例地址 `192.0.2.1`） |
 | `LEVIN_MCP_SCHEME` | 协议方案：`http`（默认）或 `https` |
 | `LEVIN_MCP_PATH` | 端点路径（默认 `/mcp`） |
 | `LEVIN_MCP_TOKEN` | Bearer 鉴权令牌（明文） |

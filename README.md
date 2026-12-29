@@ -1,6 +1,8 @@
 # Levin-MCP
 
-将已部署在远程 GPU 服务器上的 [Levin Harness](https://github.com/levinthal/levin-harness) 插件（标准 stdio MCP server）通过 `mcp-proxy`（Streamable HTTP + systemd user 模板）暴露为远程 MCP 服务，并提供极简 Python `uv tool` 客户端 **`levin-mcp`**，实现一行命令桥接、健康巡检、工具查询与直接调用。
+> **声明 / Disclaimer**：本项目为**非官方社区工具**，与 **Lévin™ Harness / Hangzhou Levinthal Biotechnology** 无关联，亦未获得其背书。本仓库仅包含客户端桥接与部署编排代码，**不包含**任何 Levin 插件源码、release 包或模型权重；相关商标归各自权利方所有。使用各科学插件与模型参数（包括但不限于 AlphaFold 3 参数、PyRosetta 及 Lévin™ Harness 服务条款）时，请自行遵守对应官方许可协议。
+
+将已部署在远程 GPU 服务器上的 [Levin Harness](https://github.com/levinthal/levin-harness) 插件（标准 stdio MCP server）通过 `mcp-proxy`（Streamable HTTP + systemd user 模板）暴露为远程 MCP 服务，并提供极简 Python `uv tool` 客户端 **`levin-mcp`**，实现一行命令桥接、健康巡检、工具查询、Colab/AutoDL 按需部署与直接调用。
 
 ```text
 本地 MCP 客户端 (Claude Code / Codex / Cursor / Orca)
@@ -87,7 +89,7 @@ Levin 插件 venv + mcp/{runner,pyrosetta,molprobity}/server.py
 
 2. **初始化默认配置（可选）**：
    ```bash
-   # 将 <host> 替换为你的服务端地址（例如局域网示例 192.0.2.1）
+   # 将 <host> 替换为你的服务端地址（例如示例 IP 192.0.2.1）
    levin-mcp config init --host <host>
    ```
    也可随时通过环境变量 `LEVIN_MCP_HOST=<host>` 或命令行 `--host <host>` 覆盖（优先级：`CLI > 环境变量 > ~/.config/levin-mcp/config.toml > 默认 127.0.0.1`）。
@@ -169,10 +171,14 @@ Levin-MCP/
 │   ├── rpc.py                  # 纯标准库 Streamable HTTP MCP JSON-RPC 客户端
 │   ├── artifacts.py            # 远端状态查询、pull/push（SSH/HTTP）与可选 HTTP 服务
 │   ├── bridge.py               # exec mcp-proxy stdio 桥接
+│   ├── colab.py                # Google Colab 部署、SSH 流式权重上传与隧道
+│   ├── autodl.py               # AutoDL 官方 OpenAPI 与数据盘 SSH 部署/隧道
 │   └── cli.py                  # CLI 主入口
 └── tests/
     ├── test_levin_mcp.py
-    └── test_artifacts.py
+    ├── test_artifacts.py
+    ├── test_colab.py
+    └── test_autodl.py
 ```
 
 ## 开发与测试
@@ -180,3 +186,7 @@ Levin-MCP/
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## 许可协议
+
+本仓库代码基于 [MIT License](LICENSE) 开源；各第三方插件、上游软件与模型权重遵循其各自原始许可协议。

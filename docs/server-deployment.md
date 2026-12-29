@@ -73,7 +73,7 @@ mkdir -p ~/.config/systemd/user
 cp deploy/systemd/levin-mcp-http@.service ~/.config/systemd/user/
 ```
 
-编辑 `~/.config/systemd/user/levin-mcp-http@.service`，在 `ExecStart` 中根据你的网络环境补充 `--allowed-host`（例如局域网示例 IP `192.0.2.1` 或服务器主机名）：
+编辑 `~/.config/systemd/user/levin-mcp-http@.service`，在 `ExecStart` 中根据你的网络环境补充 `--allowed-host`（例如示例 IP `192.0.2.1` 或服务器主机名）：
 
 ```ini
 ExecStart=%h/.local/bin/mcp-proxy \
