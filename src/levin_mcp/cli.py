@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import sys
 import time
 from dataclasses import dataclass
@@ -12,10 +13,29 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from . import __version__
+from .artifacts import (
+    ArtifactError,
+    ArtifactServerConfig,
+    DEFAULT_ARTIFACT_BIND,
+    DEFAULT_MAX_LIST_ENTRIES,
+    FetchResult,
+    HttpArtifactClient,
+    StatusInfo,
+    create_artifact_server,
+    extract_status_info,
+    fetch_via_ssh,
+    format_status_report,
+    parse_allowed_roots,
+    push_via_ssh,
+    safe_local_relpath,
+    status_via_ssh,
+)
 from .bridge import BridgeError, exec_bridge
 from .config import (
+    ArtifactCLIOverrides,
     CLIOverrides,
     ConfigError,
+    DEFAULT_ARTIFACT_PORT,
     DEFAULT_HOST,
     DEFAULT_SCHEME,
     DEFAULT_TIMEOUT,
@@ -24,13 +44,16 @@ from .config import (
     format_default_config,
     load_config_file,
     redact_toml_secrets,
+    resolve_artifact_target,
     resolve_config_path,
     resolve_target,
 )
 from .plugins import PLUGIN_BY_NAME, UnknownPluginError
 from .rpc import MCPError, MCPHttpClient, extract_tool_payload
 
-SUBCOMMANDS = {"run", "list", "check", "tools", "call", "snippet", "config"}
+SUBCOMMANDS = {"run", "list", "check", "tools", "call", "pull", "push", "status", "serve-artifacts", "snippet", "config"}
+DEFAULT_STATUS_TOOL = "predict_structure_status"
+DEFAULT_JOB_ID_KEY = "job_id"
 
 
 @dataclass
@@ -157,6 +180,223 @@ def build_parser() -> argparse.ArgumentParser:
     args_group.add_argument("--args-file", help="Path to a JSON file containing tool arguments")
     _add_connection_args(p_call, include_port_url=True, include_timeout=True)
     p_call.add_argument("--raw", action="store_true", help="Print the full raw MCP tools/call result object")
+
+    # pull
+    p_pull = subparsers.add_parser(
+        "pull",
+        help="Download remote output_dir artifacts via SSH (rsync/scp) or HTTP artifact server",
+        description=(
+            "Pull artifacts from a remote Levin server.\n\n"
+            "Examples:\n"
+            "  levin-mcp pull /srv/levin/outputs/job-123 -o ./job-123\n"
+            "  levin-mcp pull alphafold3 job-123 -o ./job-123\n"
+            "  levin-mcp pull --plugin alphafold3 --job-id job-123 --via http -o ./job-123\n"
+            "  levin-mcp call alphafold3 predict_structure_status --args '{\"job_id\":\"job-123\"}' | levin-mcp pull --from-json - -o ./out"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_pull.add_argument(
+        "target",
+        nargs="?",
+        help="Remote output directory/file path, OR plugin ID when paired with <job_id>",
+    )
+    p_pull.add_argument(
+        "job_id_pos",
+        nargs="?",
+        metavar="job_id",
+        help="Job ID (when first positional argument is a plugin ID)",
+    )
+    p_pull.add_argument("--remote-path", "--path", dest="remote_path", help="Explicit remote path to pull")
+    p_pull.add_argument("--plugin", help="Plugin ID to query for output_dir via MCP status tool")
+    p_pull.add_argument(
+        "--status-tool",
+        default=DEFAULT_STATUS_TOOL,
+        help=f"MCP tool name used to resolve output_dir (default: {DEFAULT_STATUS_TOOL})",
+    )
+    p_pull.add_argument("--job-id", help="Job ID passed to the status tool")
+    p_pull.add_argument(
+        "--job-id-key",
+        default=DEFAULT_JOB_ID_KEY,
+        help=f"Argument key for --job-id (default: {DEFAULT_JOB_ID_KEY})",
+    )
+    pull_args_group = p_pull.add_mutually_exclusive_group()
+    pull_args_group.add_argument("--args", dest="args_json", help="Status tool arguments as JSON object string")
+    pull_args_group.add_argument("--args-file", help="Path to JSON file containing status tool arguments")
+    pull_args_group.add_argument(
+        "--from-json",
+        dest="from_json",
+        help="Resolve output_dir from a status JSON file (or '-' for stdin)",
+    )
+    p_pull.add_argument("--file", dest="subfile", help="Pull only a single relative file inside output_dir")
+    p_pull.add_argument("-o", "--output", help="Local output directory or file path")
+    p_pull.add_argument(
+        "--via",
+        choices=("auto", "ssh", "http"),
+        help="Transport: auto (HTTP if artifact_url configured, else SSH), ssh, or http",
+    )
+    p_pull.add_argument("--include", action="append", help="Include glob pattern (repeatable)")
+    p_pull.add_argument("--exclude", action="append", help="Exclude glob pattern (repeatable)")
+    p_pull.add_argument("--list", action="store_true", dest="list_only", help="List remote files without downloading")
+    p_pull.add_argument("--dry-run", action="store_true", help="Show resolved paths/command without downloading")
+    p_pull.add_argument("--print-path", action="store_true", help="Print only the resolved remote output_dir and exit")
+    p_pull.add_argument("--no-archive", action="store_true", help="Download files individually instead of tar.gz (HTTP)")
+    p_pull.add_argument("--single-file", action="store_true", help="Treat remote path as a single file (SSH)")
+    p_pull.add_argument("--json", action="store_true", dest="as_json", help="Output JSON result")
+
+    # HTTP artifact server overrides for pull
+    p_pull.add_argument("--artifact-url", help="Base URL of remote HTTP artifact server (e.g. http://host:8220)")
+    p_pull.add_argument("--artifact-port", type=int, help=f"Port of remote HTTP artifact server (default: {DEFAULT_ARTIFACT_PORT})")
+    art_tok_group = p_pull.add_mutually_exclusive_group()
+    art_tok_group.add_argument("--artifact-token", help="Bearer token for HTTP artifact server")
+    art_tok_group.add_argument("--artifact-token-env", help="Env var holding Bearer token for HTTP artifact server")
+
+    # SSH overrides for pull
+    p_pull.add_argument("--ssh-host", help="SSH hostname/IP (defaults to --host)")
+    p_pull.add_argument("--ssh-user", help="SSH username")
+    p_pull.add_argument("--ssh-port", type=int, help="SSH port")
+    p_pull.add_argument("--ssh-key", help="Path to SSH private key")
+    p_pull.add_argument(
+        "--ssh-tool",
+        choices=("auto", "rsync", "scp"),
+        help="SSH transfer tool (default: auto, prefers rsync)",
+    )
+    _add_connection_args(p_pull, include_port_url=True, include_timeout=True)
+
+    # push
+    p_push = subparsers.add_parser(
+        "push",
+        help="Upload a local file or directory to a remote Levin workspace via SSH or HTTP",
+        description=(
+            "Push input files to a remote Levin workspace.\n\n"
+            "Examples:\n"
+            "  levin-mcp push ./input.cif /srv/levin/workspaces/job-1/input.cif --host <host> --ssh-user <user>\n"
+            "  levin-mcp push ./workspace /srv/levin/workspaces/job-1 --via http --artifact-url http://<host>:8220"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_push.add_argument("local_path", help="Local file or directory to upload")
+    p_push.add_argument("remote_path", help="Remote destination file or directory path")
+    p_push.add_argument(
+        "--via",
+        choices=("auto", "ssh", "http"),
+        help="Transport: auto (HTTP if artifact_url configured, else SSH), ssh, or http",
+    )
+    p_push.add_argument("--include", action="append", help="Include glob pattern (repeatable)")
+    p_push.add_argument("--exclude", action="append", help="Exclude glob pattern (repeatable)")
+    p_push.add_argument("--dry-run", action="store_true", help="Show resolved paths/command without uploading")
+    p_push.add_argument("--no-archive", action="store_true", help="Upload files individually instead of tar.gz (HTTP)")
+    p_push.add_argument("--json", action="store_true", dest="as_json", help="Output JSON result")
+    p_push.add_argument("--artifact-url", help="Base URL of remote HTTP artifact server (e.g. http://host:8220)")
+    p_push.add_argument("--artifact-port", type=int, help=f"Port of remote HTTP artifact server (default: {DEFAULT_ARTIFACT_PORT})")
+    push_art_tok = p_push.add_mutually_exclusive_group()
+    push_art_tok.add_argument("--artifact-token", help="Bearer token for HTTP artifact server")
+    push_art_tok.add_argument("--artifact-token-env", help="Env var holding Bearer token for HTTP artifact server")
+    p_push.add_argument("--ssh-host", help="SSH hostname/IP (defaults to --host)")
+    p_push.add_argument("--ssh-user", help="SSH username")
+    p_push.add_argument("--ssh-port", type=int, help="SSH port")
+    p_push.add_argument("--ssh-key", help="Path to SSH private key")
+    p_push.add_argument(
+        "--ssh-tool",
+        choices=("auto", "rsync", "scp"),
+        help="SSH transfer tool (default: auto, prefers rsync)",
+    )
+    _add_connection_args(p_push, include_port_url=False, include_timeout=True)
+
+    # status
+    p_status = subparsers.add_parser(
+        "status",
+        help="Inspect remote GPU VRAM/utilization, CPU, RAM, disk space, and running Levin jobs",
+    )
+    p_status.add_argument(
+        "--via",
+        choices=("auto", "ssh", "http"),
+        help="Transport: auto (HTTP if artifact_url configured, else SSH), ssh, or http",
+    )
+    p_status.add_argument("--disk", action="append", dest="disks", help="Remote path(s) to check disk usage for (repeatable)")
+    p_status.add_argument(
+        "--job-dir",
+        action="append",
+        dest="job_dirs",
+        help="Additional remote directory(ies) to scan for active job JSONs (SSH mode)",
+    )
+    p_status.add_argument("--json", action="store_true", dest="as_json", help="Output JSON report")
+    p_status.add_argument("--artifact-url", help="Base URL of remote HTTP artifact server (e.g. http://host:8220)")
+    p_status.add_argument("--artifact-port", type=int, help=f"Port of remote HTTP artifact server (default: {DEFAULT_ARTIFACT_PORT})")
+    st_art_tok = p_status.add_mutually_exclusive_group()
+    st_art_tok.add_argument("--artifact-token", help="Bearer token for HTTP artifact server")
+    st_art_tok.add_argument("--artifact-token-env", help="Env var holding Bearer token for HTTP artifact server")
+    p_status.add_argument("--ssh-host", help="SSH hostname/IP (defaults to --host)")
+    p_status.add_argument("--ssh-user", help="SSH username")
+    p_status.add_argument("--ssh-port", type=int, help="SSH port")
+    p_status.add_argument("--ssh-key", help="Path to SSH private key")
+    _add_connection_args(p_status, include_port_url=False, include_timeout=True)
+
+    # serve-artifacts
+    p_serve = subparsers.add_parser(
+        "serve-artifacts",
+        help="Run the HTTP artifact & status server (read-only by default; Bearer auth + root allowlist)",
+    )
+    p_serve.add_argument("--bind", help=f"Listen address (default: env LEVIN_ARTIFACTS_BIND or {DEFAULT_ARTIFACT_BIND})")
+    p_serve.add_argument("--port", type=int, help=f"Listen TCP port (default: env LEVIN_ARTIFACTS_PORT or {DEFAULT_ARTIFACT_PORT})")
+    p_serve.add_argument(
+        "--allow-root",
+        action="append",
+        dest="allow_roots",
+        help="Allowed root directory to serve for reads (repeatable; or LEVIN_ARTIFACTS_ALLOW_ROOTS)",
+    )
+    p_serve.add_argument(
+        "--allow-write",
+        action="store_true",
+        help="Enable PUT /v1/file and POST /v1/archive uploads (requires --upload-root)",
+    )
+    p_serve.add_argument(
+        "--upload-root",
+        action="append",
+        dest="upload_roots",
+        help="Allowed root directory for uploads when --allow-write is set (repeatable; or LEVIN_ARTIFACTS_UPLOAD_ROOTS)",
+    )
+    p_serve.add_argument(
+        "--status-path",
+        action="append",
+        dest="status_paths",
+        help="Path(s) included in /v1/status disk usage checks (repeatable; or LEVIN_ARTIFACTS_STATUS_PATHS)",
+    )
+    p_serve.add_argument(
+        "--job-dir",
+        action="append",
+        dest="job_dirs",
+        help="Directory(ies) scanned by /v1/status for active job JSONs (repeatable; or LEVIN_ARTIFACTS_JOB_DIRS)",
+    )
+    serve_tok_group = p_serve.add_mutually_exclusive_group()
+    serve_tok_group.add_argument("--token", help="Bearer auth token (prefer --token-env or LEVIN_ARTIFACTS_AUTH_TOKEN)")
+    serve_tok_group.add_argument("--token-env", help="Env var holding Bearer auth token")
+    p_serve.add_argument(
+        "--allowed-host",
+        action="append",
+        dest="allowed_hosts",
+        help="Allowed Host header pattern, e.g. <server-ip>:* (repeatable; or LEVIN_ARTIFACTS_ALLOWED_HOSTS)",
+    )
+    p_serve.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="Allow binding unauthenticated on non-loopback address (not recommended)",
+    )
+    p_serve.add_argument(
+        "--max-list-entries",
+        type=int,
+        default=DEFAULT_MAX_LIST_ENTRIES,
+        help=f"Maximum files returned per listing/archive (default: {DEFAULT_MAX_LIST_ENTRIES})",
+    )
+    p_serve.add_argument(
+        "--max-archive-bytes",
+        type=int,
+        help="Optional maximum uncompressed byte size allowed for /v1/archive",
+    )
+    p_serve.add_argument(
+        "--max-upload-bytes",
+        type=int,
+        help="Optional maximum byte size allowed per upload (or LEVIN_ARTIFACTS_MAX_UPLOAD_BYTES)",
+    )
 
     # snippet
     p_snippet = subparsers.add_parser(
@@ -592,6 +832,449 @@ def _cmd_snippet(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _artifact_overrides_from_ns(ns: argparse.Namespace) -> ArtifactCLIOverrides:
+    return ArtifactCLIOverrides(
+        via=getattr(ns, "via", None),
+        host=getattr(ns, "host", None),
+        artifact_url=getattr(ns, "artifact_url", None),
+        artifact_port=getattr(ns, "artifact_port", None),
+        artifact_token=getattr(ns, "artifact_token", None),
+        artifact_token_env=getattr(ns, "artifact_token_env", None),
+        token=getattr(ns, "token", None),
+        token_env=getattr(ns, "token_env", None),
+        no_verify_ssl=getattr(ns, "no_verify_ssl", None),
+        timeout=getattr(ns, "timeout", None),
+        ssh_host=getattr(ns, "ssh_host", None),
+        ssh_user=getattr(ns, "ssh_user", None),
+        ssh_port=getattr(ns, "ssh_port", None),
+        ssh_key=getattr(ns, "ssh_key", None),
+        ssh_tool=getattr(ns, "ssh_tool", None),
+        config_path=getattr(ns, "config_path", None),
+    )
+
+
+def _format_bytes(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            if unit == "B":
+                return f"{int(value)} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{num_bytes} B"
+
+
+def _load_status_json(source: str) -> Any:
+    if source == "-":
+        raw = sys.stdin.read()
+        label = "stdin"
+    else:
+        try:
+            raw = Path(source).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ConfigError(f"Failed to read --from-json {source}: {exc}") from exc
+        label = f"--from-json {source}"
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"Invalid JSON from {label}: {exc}") from exc
+    if isinstance(parsed, Mapping) and ("structuredContent" in parsed or "content" in parsed):
+        payload, is_err = extract_tool_payload(parsed)
+        if is_err:
+            raise ArtifactError(f"Status payload indicates error: {payload}")
+        return payload
+    return parsed
+
+
+def _resolve_fetch_source(
+    ns: argparse.Namespace,
+    *,
+    known_plugins: set[str],
+    config_data: Mapping[str, Any],
+) -> tuple[str, str | None, StatusInfo | None]:
+    """Return ``(remote_path, plugin_name, status_info)`` for ``fetch``."""
+    plugin_name: str | None = ns.plugin
+    job_id: str | None = ns.job_id
+    explicit_remote: str | None = ns.remote_path
+
+    if ns.target is not None:
+        if ns.job_id_pos is not None:
+            if plugin_name:
+                raise ConfigError("Cannot specify both --plugin and positional <plugin> <job_id>")
+            if job_id:
+                raise ConfigError("Cannot specify both --job-id and positional <job_id>")
+            plugin_name = ns.target
+            job_id = ns.job_id_pos
+        elif plugin_name:
+            if job_id:
+                raise ConfigError("Unexpected extra positional argument when --plugin and --job-id are set")
+            job_id = ns.target
+        elif ns.target in known_plugins and ns.from_json is None and explicit_remote is None:
+            if not (ns.args_json or ns.args_file or job_id):
+                raise ConfigError(
+                    f"Plugin {ns.target!r} requires a job ID or status args, e.g. "
+                    f"'levin-mcp pull {ns.target} <job_id>' or '--args ...'"
+                )
+            plugin_name = ns.target
+        else:
+            if explicit_remote:
+                raise ConfigError("Cannot specify both positional remote path and --remote-path")
+            explicit_remote = ns.target
+
+    if explicit_remote and (plugin_name or ns.from_json or ns.args_json or ns.args_file):
+        raise ConfigError("Specify either a remote path OR --plugin/--from-json, not both")
+
+    if explicit_remote:
+        return explicit_remote, None, None
+
+    if ns.from_json is not None:
+        if plugin_name:
+            raise ConfigError("Cannot combine --from-json with --plugin")
+        payload = _load_status_json(ns.from_json)
+        info = extract_status_info(payload)
+        return info.output_dir, None, info
+
+    if plugin_name:
+        arguments = _load_tool_args(ns)
+        if job_id is not None:
+            arguments.setdefault(ns.job_id_key, job_id)
+        target = resolve_target(plugin_name, cli=_overrides_from_ns(ns), config_data=config_data)
+        with MCPHttpClient(
+            target.url,
+            token=target.token,
+            timeout=target.timeout,
+            no_verify_ssl=target.no_verify_ssl,
+        ) as client:
+            client.initialize()
+            result = client.call_tool(ns.status_tool, arguments)
+        payload, is_err = extract_tool_payload(result)
+        if is_err:
+            raise ArtifactError(f"{plugin_name}.{ns.status_tool} returned error: {payload}")
+        info = extract_status_info(payload)
+        return info.output_dir, plugin_name, info
+
+    raise ConfigError(
+        "Missing artifact source. Pass a remote path, '<plugin> <job_id>', '--plugin <plugin> --args ...', or '--from-json <file|->'."
+    )
+
+
+def _cmd_pull(ns: argparse.Namespace) -> int:
+    _, config_data, _ = load_config_file(ns.config_path)
+    known_plugins = {spec.name for spec in all_plugin_specs(config_data)}
+
+    remote_path, plugin_name, status_info = _resolve_fetch_source(
+        ns, known_plugins=known_plugins, config_data=config_data
+    )
+    if status_info and status_info.is_incomplete_or_failed:
+        print(
+            f"warning: job status is {status_info.status!r}; artifacts may be incomplete",
+            file=sys.stderr,
+        )
+
+    is_single_file = bool(ns.single_file)
+    if ns.subfile:
+        rel = safe_local_relpath(ns.subfile)
+        remote_path = posixpath.join(remote_path.rstrip("/"), rel.as_posix())
+        is_single_file = True
+
+    if ns.print_path:
+        if ns.as_json:
+            out: dict[str, Any] = {"ok": True, "remote_path": remote_path}
+            if status_info:
+                if status_info.status is not None:
+                    out["status"] = status_info.status
+                if status_info.job_id is not None:
+                    out["job_id"] = status_info.job_id
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+        else:
+            print(remote_path)
+        return 0
+
+    art_target = resolve_artifact_target(
+        plugin_name=plugin_name,
+        cli=_artifact_overrides_from_ns(ns),
+        config_data=config_data,
+    )
+    output_path = Path(ns.output).expanduser() if ns.output else None
+
+    if art_target.via == "http":
+        client = HttpArtifactClient(
+            art_target.artifact_url,
+            token=art_target.artifact_token,
+            timeout=art_target.timeout,
+            no_verify_ssl=art_target.no_verify_ssl,
+        )
+        result = client.fetch(
+            remote_path,
+            output=output_path,
+            include=ns.include,
+            exclude=ns.exclude,
+            dry_run=bool(ns.dry_run),
+            list_only=bool(ns.list_only),
+            use_archive=not bool(ns.no_archive),
+        )
+    else:
+        result = fetch_via_ssh(
+            remote_path,
+            output=output_path,
+            host=art_target.ssh_host,
+            user=art_target.ssh_user,
+            port=art_target.ssh_port,
+            key=art_target.ssh_key,
+            tool=art_target.ssh_tool,
+            include=ns.include,
+            exclude=ns.exclude,
+            dry_run=bool(ns.dry_run),
+            list_only=bool(ns.list_only),
+            single_file=is_single_file,
+        )
+
+    if status_info:
+        result = FetchResult(
+            via=result.via,
+            remote_path=result.remote_path,
+            local_path=result.local_path,
+            files=result.files,
+            total_bytes=result.total_bytes,
+            dry_run=result.dry_run,
+            listed_only=result.listed_only,
+            status=status_info.status,
+            job_id=status_info.job_id,
+            command=result.command,
+            warnings=result.warnings,
+        )
+
+    if ns.as_json:
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+
+    for warning in result.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+
+    if result.status:
+        meta = f"job={result.job_id} status={result.status}" if result.job_id else f"status={result.status}"
+        print(f"Status: {meta}")
+
+    if result.listed_only:
+        print(f"Remote ({result.via}): {result.remote_path} — {len(result.files)} file(s), {_format_bytes(result.total_bytes)}")
+        for entry in result.files:
+            print(f"  {entry.path} ({_format_bytes(entry.size)})")
+        return 0
+
+    if result.dry_run:
+        print(f"[dry-run] via={result.via} remote={result.remote_path} -> local={result.local_path}")
+        if result.command:
+            print("Command:", " ".join(result.command))
+        if result.files:
+            print(f"Would pull {len(result.files)} file(s) ({_format_bytes(result.total_bytes)}):")
+            for entry in result.files:
+                print(f"  {entry.path} ({_format_bytes(entry.size)})")
+        return 0
+
+    print(
+        f"Pulled {len(result.files)} file(s) ({_format_bytes(result.total_bytes)}) "
+        f"via {result.via}: {result.remote_path} -> {result.local_path}"
+    )
+    return 0
+
+
+def _cmd_push(ns: argparse.Namespace) -> int:
+    _, config_data, _ = load_config_file(ns.config_path)
+    art_target = resolve_artifact_target(
+        cli=_artifact_overrides_from_ns(ns),
+        config_data=config_data,
+    )
+    local_path = Path(ns.local_path).expanduser()
+    if art_target.via == "http":
+        client = HttpArtifactClient(
+            art_target.artifact_url,
+            token=art_target.artifact_token,
+            timeout=art_target.timeout,
+            no_verify_ssl=art_target.no_verify_ssl,
+        )
+        result = client.push(
+            local_path,
+            ns.remote_path,
+            include=ns.include,
+            exclude=ns.exclude,
+            dry_run=bool(ns.dry_run),
+            use_archive=not bool(ns.no_archive),
+        )
+    else:
+        result = push_via_ssh(
+            local_path,
+            ns.remote_path,
+            host=art_target.ssh_host,
+            user=art_target.ssh_user,
+            port=art_target.ssh_port,
+            key=art_target.ssh_key,
+            tool=art_target.ssh_tool,
+            include=ns.include,
+            exclude=ns.exclude,
+            dry_run=bool(ns.dry_run),
+        )
+
+    if ns.as_json:
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+
+    for warning in result.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+
+    if result.dry_run:
+        print(f"[dry-run] via={result.via} local={result.local_path} -> remote={result.remote_path}")
+        if result.command:
+            print("Command:", " ".join(result.command))
+        if result.files:
+            print(f"Would push {len(result.files)} file(s) ({_format_bytes(result.total_bytes)}):")
+            for entry in result.files:
+                print(f"  {entry.path} ({_format_bytes(entry.size)})")
+        return 0
+
+    print(
+        f"Pushed {len(result.files)} file(s) ({_format_bytes(result.total_bytes)}) "
+        f"via {result.via}: {result.local_path} -> {result.remote_path}"
+    )
+    return 0
+
+
+def _cmd_status(ns: argparse.Namespace) -> int:
+    _, config_data, _ = load_config_file(ns.config_path)
+    art_target = resolve_artifact_target(
+        cli=_artifact_overrides_from_ns(ns),
+        config_data=config_data,
+    )
+    disks = list(ns.disks or ())
+    job_dirs = list(ns.job_dirs or ())
+
+    if art_target.via == "http":
+        client = HttpArtifactClient(
+            art_target.artifact_url,
+            token=art_target.artifact_token,
+            timeout=art_target.timeout,
+            no_verify_ssl=art_target.no_verify_ssl,
+        )
+        report = client.status(disk_paths=disks)
+        via_label = f"http:{art_target.artifact_url}"
+    else:
+        report = status_via_ssh(
+            host=art_target.ssh_host,
+            user=art_target.ssh_user,
+            port=art_target.ssh_port,
+            key=art_target.ssh_key,
+            disk_paths=disks,
+            job_dirs=job_dirs,
+            timeout=art_target.timeout,
+        )
+        target_s = f"{art_target.ssh_user}@{art_target.ssh_host}" if art_target.ssh_user else art_target.ssh_host
+        via_label = f"ssh:{target_s}"
+
+    if ns.as_json:
+        print(json.dumps({**report, "via": via_label}, indent=2, ensure_ascii=False))
+        return 0
+
+    print(format_status_report(report, via=via_label))
+    return 0
+
+
+def _cmd_serve_artifacts(ns: argparse.Namespace) -> int:
+    bind = (ns.bind or os.environ.get("LEVIN_ARTIFACTS_BIND") or DEFAULT_ARTIFACT_BIND).strip()
+    raw_port = ns.port if ns.port is not None else os.environ.get("LEVIN_ARTIFACTS_PORT", "").strip()
+    if raw_port == "" or raw_port is None:
+        port = DEFAULT_ARTIFACT_PORT
+    else:
+        try:
+            port = int(raw_port)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid artifact server port: {raw_port!r}") from exc
+        if not (1 <= port <= 65535):
+            raise ConfigError(f"Artifact server port must be between 1 and 65535, got {port}")
+
+    raw_roots: list[str] = list(ns.allow_roots or [])
+    env_roots = os.environ.get("LEVIN_ARTIFACTS_ALLOW_ROOTS", "").strip()
+    if not raw_roots and env_roots:
+        raw_roots.append(env_roots)
+    allowed_roots = parse_allowed_roots(raw_roots)
+
+    env_allow_write = os.environ.get("LEVIN_ARTIFACTS_ALLOW_WRITE", "").strip().lower() in {"1", "true", "yes", "on"}
+    allow_write = bool(ns.allow_write or env_allow_write)
+
+    raw_upload_roots: list[str] = list(ns.upload_roots or [])
+    env_upload_roots = os.environ.get("LEVIN_ARTIFACTS_UPLOAD_ROOTS", "").strip()
+    if not raw_upload_roots and env_upload_roots:
+        raw_upload_roots.append(env_upload_roots)
+    upload_roots = parse_allowed_roots(raw_upload_roots)
+
+    raw_status_paths: list[str] = list(ns.status_paths or [])
+    env_status_paths = os.environ.get("LEVIN_ARTIFACTS_STATUS_PATHS", "").strip()
+    if not raw_status_paths and env_status_paths:
+        raw_status_paths.append(env_status_paths)
+    status_paths = parse_allowed_roots(raw_status_paths)
+
+    raw_job_dirs: list[str] = list(ns.job_dirs or [])
+    env_job_dirs = os.environ.get("LEVIN_ARTIFACTS_JOB_DIRS", "").strip()
+    if not raw_job_dirs and env_job_dirs:
+        raw_job_dirs.append(env_job_dirs)
+    job_dirs = parse_allowed_roots(raw_job_dirs)
+
+    max_upload_bytes = ns.max_upload_bytes
+    if max_upload_bytes is None:
+        env_max_up = os.environ.get("LEVIN_ARTIFACTS_MAX_UPLOAD_BYTES", "").strip()
+        if env_max_up:
+            try:
+                max_upload_bytes = int(env_max_up)
+            except ValueError as exc:
+                raise ConfigError(f"Invalid LEVIN_ARTIFACTS_MAX_UPLOAD_BYTES: {env_max_up!r}") from exc
+
+    auth_token: str | None = None
+    if ns.token is not None:
+        if not ns.token:
+            raise ConfigError("--token must not be empty")
+        auth_token = ns.token
+    elif ns.token_env is not None:
+        auth_token = os.environ.get(ns.token_env)
+        if not auth_token:
+            raise ConfigError(f"Environment variable {ns.token_env!r} specified by --token-env is not set or empty")
+    else:
+        auth_token = os.environ.get("LEVIN_ARTIFACTS_AUTH_TOKEN") or os.environ.get("MCP_PROXY_AUTH_TOKEN") or None
+
+    allowed_hosts: list[str] = list(ns.allowed_hosts or [])
+    env_hosts = os.environ.get("LEVIN_ARTIFACTS_ALLOWED_HOSTS", "").strip()
+    if not allowed_hosts and env_hosts:
+        allowed_hosts.extend(h.strip() for h in env_hosts.split(",") if h.strip())
+
+    config = ArtifactServerConfig(
+        allowed_roots=allowed_roots,
+        bind=bind,
+        port=port,
+        auth_token=auth_token,
+        allowed_hosts=tuple(allowed_hosts),
+        allow_unauthenticated=bool(ns.allow_unauthenticated),
+        allow_write=allow_write,
+        upload_roots=upload_roots,
+        max_list_entries=ns.max_list_entries,
+        max_archive_bytes=ns.max_archive_bytes,
+        max_upload_bytes=max_upload_bytes,
+        status_paths=status_paths,
+        job_dirs=job_dirs,
+    )
+    server = create_artifact_server(config)
+    roots_str = ", ".join(str(r) for r in allowed_roots)
+    auth_mode = "bearer" if auth_token else "NONE"
+    write_mode = f"rw[{', '.join(str(r) for r in upload_roots)}]" if allow_write else "ro"
+    print(
+        f"Serving Levin artifacts & status on http://{bind}:{port} (auth={auth_mode}, mode={write_mode}, roots=[{roots_str}])",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def _cmd_config(ns: argparse.Namespace) -> int:
     action = ns.config_action
     if action == "path":
@@ -602,11 +1285,16 @@ def _cmd_config(ns: argparse.Namespace) -> int:
     if action == "show":
         path, data, exists = load_config_file(ns.config_path)
         sample = resolve_target("proteinmpnn", cli=CLIOverrides(config_path=ns.config_path), config_data=data)
+        art = resolve_artifact_target(cli=ArtifactCLIOverrides(config_path=ns.config_path), config_data=data)
         print(f"Config path: {path} ({'exists' if exists else 'not created'})")
         print(f"Effective host: {sample.host}")
         print(f"Effective timeout: {sample.timeout}s")
         print(f"Effective no_verify_ssl: {sample.no_verify_ssl}")
         print(f"Effective token source: {sample.token_source or 'none'}")
+        print(f"Effective fetch_via: {art.via} ({art.via_source})")
+        print(f"Effective ssh target: {f'{art.ssh_user}@' if art.ssh_user else ''}{art.ssh_host}" + (f":{art.ssh_port}" if art.ssh_port else ""))
+        print(f"Effective artifact_url: {art.artifact_url}")
+        print(f"Effective artifact token source: {art.artifact_token_source or 'none'}")
         if exists:
             print("\n--- config.toml ---")
             print(redact_toml_secrets(path.read_text(encoding="utf-8")).rstrip())
@@ -672,6 +1360,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_tools(ns)
         if ns.command == "call":
             return _cmd_call(ns)
+        if ns.command == "pull":
+            return _cmd_pull(ns)
+        if ns.command == "push":
+            return _cmd_push(ns)
+        if ns.command == "status":
+            return _cmd_status(ns)
+        if ns.command == "serve-artifacts":
+            return _cmd_serve_artifacts(ns)
         if ns.command == "snippet":
             return _cmd_snippet(ns)
         if ns.command == "config":
@@ -681,7 +1377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ConfigError, UnknownPluginError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    except (MCPError, BridgeError) as exc:
+    except (MCPError, BridgeError, ArtifactError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

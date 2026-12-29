@@ -22,6 +22,8 @@ Levin 插件 venv + mcp/{runner,pyrosetta,molprobity}/server.py
 - **极简客户端工具 (`levin-mcp`)**：仅依赖 `mcp-proxy>=0.15.3` 与 Python 3.11+ 标准库，支持：
   - `levin-mcp run <plugin>` / `levin-mcp <plugin>`：本地 stdio 桥接远程 Streamable HTTP `/mcp`
   - `levin-mcp check`：端到端校验 `initialize` → `tools/list` → `health` → `preflight`（及 `model_readiness`）
+  - `levin-mcp status`：查看远端 GPU 显存/利用率/温度/功耗、CPU/内存/磁盘余量，以及运行中的 Levin/GPU 进程与活跃 `job_id`
+  - `levin-mcp pull` / `push`：拉取远端 `output_dir` 产物或上传本地 workspace 输入文件（默认 SSH `rsync`/`scp` 零服务端改造，也支持可选 HTTP 服务 `levin-mcp serve-artifacts`）
   - `levin-mcp list` / `tools` / `call` / `snippet` / `config`
 
 ---
@@ -104,6 +106,16 @@ Levin 插件 venv + mcp/{runner,pyrosetta,molprobity}/server.py
    # 直接调用单个工具
    levin-mcp call proteinmpnn preflight --host <host>
 
+   # 查看远端 GPU 显存/利用率、CPU/内存/磁盘与当前 running 的任务/进程
+   levin-mcp status --host <host> --ssh-user <user>
+
+   # 上传本地输入文件/目录到远端 workspace
+   levin-mcp push ./input.cif /srv/levin/workspaces/job-1/input.cif --host <host> --ssh-user <user>
+
+   # 拉取远端产物（直接指定路径，或通过 predict_structure_status 自动解析 output_dir）
+   levin-mcp pull /srv/levin/outputs/job-123 -o ./job-123 --host <host> --ssh-user <user>
+   levin-mcp pull alphafold3 job-123 -o ./job-123 --host <host> --via http --artifact-token-env LEVIN_ARTIFACTS_AUTH_TOKEN
+
    # 作为 stdio MCP server 运行（两种写法等价）
    levin-mcp run proteinmpnn --host <host>
    levin-mcp proteinmpnn --host <host>
@@ -145,17 +157,21 @@ Levin-MCP/
 │   └── client-usage.md         # uv tool 客户端、config.toml、各 MCP 客户端接入指南
 ├── deploy/
 │   ├── systemd/
-│   │   └── levin-mcp-http@.service
+│   │   ├── levin-mcp-http@.service
+│   │   └── levin-mcp-artifacts.service
 │   ├── env.example
+│   ├── artifacts.env.example
 │   └── generate-env.py         # 扫描 ~/.levin/plugins/envs 自动生成 env 文件
 ├── src/levin_mcp/
 │   ├── plugins.py              # 12 个 Levin 插件注册表
-│   ├── config.py               # 配置与优先级解析
+│   ├── config.py               # 配置与优先级解析（含 SSH 与产物服务）
 │   ├── rpc.py                  # 纯标准库 Streamable HTTP MCP JSON-RPC 客户端
+│   ├── artifacts.py            # 远端状态查询、pull/push（SSH/HTTP）与可选 HTTP 服务
 │   ├── bridge.py               # exec mcp-proxy stdio 桥接
 │   └── cli.py                  # CLI 主入口
 └── tests/
-    └── test_levin_mcp.py
+    ├── test_levin_mcp.py
+    └── test_artifacts.py
 ```
 
 ## 开发与测试

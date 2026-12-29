@@ -45,6 +45,16 @@ CLI 参数 > 环境变量 (LEVIN_MCP_*) > ~/.config/levin-mcp/config.toml > 内�
 | `LEVIN_MCP_NO_VERIFY_SSL` | 设为 `1`/`true` 时跳过 TLS 证书校验（仅限内网自签名证书） |
 | `LEVIN_MCP_TRUST_ENV` | 设为 `1`/`true` 时保留终端 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`（默认全部剥离直连，防止代理劫持局域网请求、触发 `httpx` 的 SOCKS 报错，或因 `NO_PROXY` 含 `::1,[::1]` 触发 `httpx.InvalidURL: Invalid port: ':1]'`） |
 | `LEVIN_MCP_CONFIG` | 自定义 `config.toml` 路径 |
+| `LEVIN_MCP_FETCH_VIA` | `pull`/`push`/`status` 默认传输方式：`auto`（默认）、`ssh` 或 `http` |
+| `LEVIN_MCP_SSH_HOST` | SSH 主机名/IP（默认复用 `host`） |
+| `LEVIN_MCP_SSH_USER` | SSH 用户名 |
+| `LEVIN_MCP_SSH_PORT` | SSH 端口 |
+| `LEVIN_MCP_SSH_KEY` | SSH 私钥路径 |
+| `LEVIN_MCP_SSH_TOOL` | SSH 传输工具：`auto`（优先 `rsync`）、`rsync` 或 `scp` |
+| `LEVIN_MCP_ARTIFACT_URL` | 只读 HTTP 产物服务根地址（如 `http://<host>:8220`；配置后 `auto` 自动优先 HTTP） |
+| `LEVIN_MCP_ARTIFACT_PORT` | 只读 HTTP 产物服务端口（默认 `8220`） |
+| `LEVIN_MCP_ARTIFACT_TOKEN` | HTTP 产物服务 Bearer 令牌（明文） |
+| `LEVIN_MCP_ARTIFACT_TOKEN_ENV` | 存放 HTTP 产物服务 Bearer 令牌的环境变量名 |
 
 ### 配置文件 `~/.config/levin-mcp/config.toml`
 
@@ -66,6 +76,15 @@ timeout = 30
 no_verify_ssl = false
 # token_env = "MCP_PROXY_AUTH_TOKEN"
 
+# 可选：产物传输与服务器状态默认配置（levin-mcp pull / push / status）
+# fetch_via = "auto"            # "auto" | "ssh" | "http"
+# ssh_user = "<remote-user>"
+# ssh_port = 22
+# ssh_key = "~/.ssh/id_ed25519"
+# ssh_tool = "auto"             # "auto" | "rsync" | "scp"
+# artifact_url = "http://<host>:8220"
+# artifact_token_env = "LEVIN_ARTIFACTS_AUTH_TOKEN"
+
 # 可选：单插件覆盖
 # [plugins.alphafold3]
 # timeout = 120
@@ -78,7 +97,7 @@ no_verify_ssl = false
 # description = "pKa prediction (PROPKA 3)"
 ```
 
-> `levin-mcp config show` 会自动将配置文件中的明文字面量 `token = "..."` 脱敏显示为 `"<redacted>"`。
+> `levin-mcp config show` 会自动将配置文件中的明文字面量 `token = "..."` 与 `artifact_token = "..."` 脱敏显示为 `"<redacted>"`。
 
 ---
 
@@ -138,7 +157,69 @@ levin-mcp call alphafold3 preflight --host <host> --args '{}'
 levin-mcp call proteinmpnn design_sequences --host <host> --args-file params.json --timeout 180 --raw
 ```
 
-### 3.6 `snippet`：生成客户端配置片段
+### 3.6 `status`：查看服务器负载、GPU 显存与活跃任务
+
+提交 `protenix-v2`、`alphafold3`、`bioemu2` 等大显存任务前，快速确认 GPU 显存余量、利用率、CPU/内存/磁盘以及正在运行的 Levin/GPU 进程和活跃 `job_id`（默认走 SSH 只读 Python 探针，免服务端安装；配置 `artifact_url` 或 `--via http` 时走 `GET /v1/status`）：
+
+```bash
+# 默认 SSH 探针（免服务端部署）
+levin-mcp status --host <host> --ssh-user <user>
+
+# 额外检查指定磁盘挂载点或任务状态目录，或输出 JSON
+levin-mcp status --host <host> --ssh-user <user> --disk /data --job-dir /srv/levin/outputs --json
+
+# 通过 HTTP 服务查询
+levin-mcp status --via http --artifact-url http://<host>:8220 --artifact-token-env LEVIN_ARTIFACTS_AUTH_TOKEN
+```
+
+### 3.7 `pull`：拉取远端产物
+
+支持直接指定远端 `output_dir` 路径，或自动调用插件状态工具（默认 `predict_structure_status`）解析 `output_dir` 后拉取；同时支持从状态 JSON 文件或管道 stdin 读取。
+
+- **传输方式**：`--via auto`（默认）在配置了 `artifact_url` / `artifact_port` 时自动使用 **HTTP**，否则默认使用 **SSH**（优先 `rsync`，回退 `scp`，无需改动服务端）。
+- **路径一致性**：无论是 HTTP `tar.gz`、`rsync` 还是 `scp`，拉取目录时都会将远端目录内容直接放入 `-o <dest_dir>`；省略 `-o` 时默认保存到 `./<basename>`。
+
+```bash
+# 1. 直接通过远端路径拉取（默认 SSH rsync/scp）
+levin-mcp pull /srv/levin/outputs/job-123 -o ./job-123 --host <host> --ssh-user <user>
+
+# 2. 传插件 + job_id，自动调用 predict_structure_status 解析 output_dir 并拉取
+levin-mcp pull alphafold3 job-123 -o ./job-123 --host <host> --ssh-user <user>
+
+# 3. 自定义状态工具与参数，或仅打印远端 output_dir 路径
+levin-mcp pull --plugin protenix-v2 --status-tool predict_structure_status --args '{"job_id":"job-123"}' --print-path --host <host>
+
+# 4. 配合 levin-mcp call 管道使用（支持普通 JSON 或 --raw MCP envelope）
+levin-mcp call alphafold3 predict_structure_status --host <host> --args '{"job_id":"job-123"}' \
+  | levin-mcp pull --from-json - -o ./job-123 --host <host> --ssh-user <user>
+
+# 5. 使用 HTTP 产物服务（免 SSH）并支持过滤 / 预览 / 列表 / 单文件
+levin-mcp pull alphafold3 job-123 --via http --artifact-url http://<host>:8220 \
+  --artifact-token-env LEVIN_ARTIFACTS_AUTH_TOKEN --list
+levin-mcp pull /srv/levin/outputs/job-123 --via http --artifact-url http://<host>:8220 \
+  --artifact-token-env LEVIN_ARTIFACTS_AUTH_TOKEN --include '*.cif' --include '*.json' -o ./job-123
+levin-mcp pull alphafold3 job-123 --file summary_confidence.json -o ./summary_confidence.json --host <host> --ssh-user <user>
+levin-mcp pull /srv/levin/outputs/job-123 --dry-run --json --host <host> --ssh-user <user>
+```
+
+### 3.8 `push`：上传本地文件/目录到远端 workspace
+
+支持将本地输入文件（如 `.cif` / `.pdb` / `.fasta` / 配置 JSON）或整个 workspace 目录上传到远端；默认走 SSH（优先 `rsync`，回退 `scp`）。使用 `--via http` 时，需在服务端 `serve-artifacts` 显式开启 `LEVIN_ARTIFACTS_ALLOW_WRITE=1` 与 `LEVIN_ARTIFACTS_UPLOAD_ROOTS`。
+
+```bash
+# SSH 上传单文件或目录
+levin-mcp push ./input.cif /srv/levin/workspaces/job-1/input.cif --host <host> --ssh-user <user>
+levin-mcp push ./workspace /srv/levin/workspaces/job-1 --host <host> --ssh-user <user> --exclude '*.tmp'
+
+# HTTP 上传（需服务端开启 --allow-write 与 --upload-root）
+levin-mcp push ./workspace /srv/levin/workspaces/job-1 --via http \
+  --artifact-url http://<host>:8220 --artifact-token-env LEVIN_ARTIFACTS_AUTH_TOKEN
+
+# dry-run 预览
+levin-mcp push ./workspace /srv/levin/workspaces/job-1 --dry-run --json --host <host> --ssh-user <user>
+```
+
+### 3.9 `snippet`：生成客户端配置片段
 
 ```bash
 # JSON 格式（适用于 Claude Code / Cursor / Orca 等）

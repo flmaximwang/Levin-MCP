@@ -1,0 +1,20 @@
+[Unit]
+Description=Levin MCP HTTP artifact and server status service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/levin-mcp-http/artifacts.env
+# Runs the built-in stdlib artifact & status server:
+#   GET  /health, /v1/status, /v1/list, /v1/file, /v1/archive
+#   PUT  /v1/file, POST /v1/archive (only when LEVIN_ARTIFACTS_ALLOW_WRITE=1 + UPLOAD_ROOTS)
+# Requires LEVIN_ARTIFACTS_ALLOW_ROOTS and (for non-loopback bind) LEVIN_ARTIFACTS_AUTH_TOKEN.
+ExecStart=%h/.local/bin/levin-mcp serve-artifacts
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
+
+[Install]
+WantedBy=default.target

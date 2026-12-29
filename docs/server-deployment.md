@@ -191,7 +191,39 @@ systemctl --user restart 'levin-mcp-http@*.service'
 
 ---
 
-## 6. 已知运行限制与注意事项
+## 6. 可选：HTTP 产物与服务器状态服务（`levin-mcp serve-artifacts`）
+
+如果客户端没有 SSH 权限（或希望通过统一 Bearer Token + 根目录白名单查看 GPU/任务状态、拉取 `predict_structure_status` 返回的 `output_dir`，以及按需上传 workspace 输入），可在 GPU 服务器上部署内置的 HTTP 服务（默认只读）：
+
+1. **安装 `levin-mcp` 到服务端**（`uv tool install /path/to/Levin-MCP`）。
+2. **创建环境文件** `~/.config/levin-mcp-http/artifacts.env`（模板见 [deploy/artifacts.env.example](../deploy/artifacts.env.example)）：
+   ```dotenv
+   LEVIN_ARTIFACTS_BIND=0.0.0.0
+   LEVIN_ARTIFACTS_PORT=8220
+   LEVIN_ARTIFACTS_ALLOW_ROOTS=/home/<user>/levin-outputs:/home/<user>/.levin/plugins/runtime-outputs
+   LEVIN_ARTIFACTS_AUTH_TOKEN=<replace-with-strong-random-token>
+   LEVIN_ARTIFACTS_ALLOWED_HOSTS=127.0.0.1:*,localhost:*,<server-ip>:*
+   # 如需支持 `levin-mcp push --via http`，同时显式开启以下两项（默认只读）：
+   # LEVIN_ARTIFACTS_ALLOW_WRITE=1
+   # LEVIN_ARTIFACTS_UPLOAD_ROOTS=/home/<user>/levin-workspaces
+   # LEVIN_ARTIFACTS_MAX_UPLOAD_BYTES=536870912
+   ```
+3. **安装并启动 systemd user 单元**（[deploy/systemd/levin-mcp-artifacts.service](../deploy/systemd/levin-mcp-artifacts.service)）：
+   ```bash
+   cp deploy/systemd/levin-mcp-artifacts.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now levin-mcp-artifacts.service
+   ```
+4. **安全特性**：
+   - 默认只读：仅允许 `GET`（`/health`、`/v1/status`、`/v1/list`、`/v1/file`、`/v1/archive`）；`PUT /v1/file` 与 `POST /v1/archive` 仅在同时设置 `LEVIN_ARTIFACTS_ALLOW_WRITE=1` 和独立的 `LEVIN_ARTIFACTS_UPLOAD_ROOTS` 后才会启用。
+   - `/v1/status` 返回 GPU 显存/利用率/温度/功耗、CPU 负载、内存、磁盘余量、运行中的 Levin/GPU 进程以及 `runtime-data`/指定目录中活跃的 `job_id`。
+   - 读写均强制校验根目录白名单并解析符号链接，拒绝越权路径与符号链接逃逸（`403`）。
+   - 绑定非回环地址时若未配置 `LEVIN_ARTIFACTS_AUTH_TOKEN` 会拒绝启动（除非显式传递 `--allow-unauthenticated`）。
+   - 使用 `hmac.compare_digest` 校验 Bearer Token，可选 `LEVIN_ARTIFACTS_ALLOWED_HOSTS` 防护 Host 头。
+
+---
+
+## 7. 已知运行限制与注意事项
 
 1. **绕过 Levin Remote Worker，无 GPU 作业排队**：
    HTTP 桥接直接拉起各插件的 stdio MCP 进程，不经过 Levin Remote Worker 的调度与隔离。并发调用多个 GPU 插件会共享同一张 GPU（默认 GPU 0），大显存任务（如 AlphaFold 3、Protenix v2、OpenDDE、BioEmu2）请避免同时并发执行以防 OOM。
