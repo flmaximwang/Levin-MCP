@@ -335,6 +335,23 @@ REL="$PLUGIN_BASE/releases/${{REL_HASH}}"
 tar -xzf "$ARCHIVE" -C "$PLUGIN_BASE/releases/"
 
 export PATH="$HOME/.local/bin:/root/miniconda3/bin:/opt/conda/bin:/usr/local/bin:$PATH"
+if [ -f /etc/network_turbo ]; then
+  echo "Enabling AutoDL academic accelerator (/etc/network_turbo)..."
+  set +u
+  source /etc/network_turbo || true
+  set -u
+  export NO_PROXY="${{NO_PROXY:+${{NO_PROXY}},}}127.0.0.1,localhost,::1"
+  export no_proxy="${{no_proxy:+${{no_proxy}},}}127.0.0.1,localhost,::1"
+fi
+if [ -z "${{UV_DEFAULT_INDEX:-}}" ] && [ -z "${{UV_INDEX_URL:-}}" ] && command -v python3 >/dev/null 2>&1; then
+  PIP_IDX=$(python3 -m pip config get global.index-url 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)
+  case "$PIP_IDX" in
+    http://*|https://*)
+      export UV_DEFAULT_INDEX="$PIP_IDX"
+      echo "Using pip index mirror for uv: $UV_DEFAULT_INDEX"
+      ;;
+  esac
+fi
 {uv_cache_line}if ! command -v uv >/dev/null 2>&1; then
   echo "uv not found; installing uv..."
   if command -v python3 >/dev/null 2>&1; then
@@ -437,12 +454,12 @@ nohup env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY
 echo $! > "$PID_FILE"
 
 for _ in $(seq 1 30); do
-  if curl -sS -m 2 "http://127.0.0.1:$MCP_PROXY_PORT/status" >/dev/null 2>&1; then
+  if curl --noproxy '*' -sS -m 2 "http://127.0.0.1:$MCP_PROXY_PORT/status" >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
-curl -sS -m 5 "http://127.0.0.1:$MCP_PROXY_PORT/status"
+curl --noproxy '*' -sS -m 5 "http://127.0.0.1:$MCP_PROXY_PORT/status"
 echo ""
 """
 

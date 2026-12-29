@@ -101,6 +101,10 @@ class AutoDLHelpersTests(unittest.TestCase):
         self.assertIn("export UV_CACHE_DIR=/root/autodl-tmp/levin-envs/.uv-cache", script)
         self.assertIn("if ! command -v uv >/dev/null 2>&1; then", script)
         self.assertIn("python3 -m pip install --no-cache-dir -U uv", script)
+        self.assertIn("source /etc/network_turbo || true", script)
+        self.assertIn("127.0.0.1,localhost,::1", script)
+        self.assertIn("UV_DEFAULT_INDEX", script)
+        self.assertIn("curl --noproxy '*'", script)
 
     def test_cli_normalize_keeps_autodl_subcommand(self) -> None:
         self.assertEqual(cli.normalize_argv(["autodl", "status"]), ["autodl", "status"])
