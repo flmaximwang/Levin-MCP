@@ -242,12 +242,21 @@ systemctl --user restart 'levin-mcp-http@*.service'
 
 ## 8. 在 Google Colab 上临时部署（无 `systemd`）
 
-可通过 `google-colab-cli`（`uv tool install google-colab-cli`）在 Colab GPU 会话上按需部署单个插件（已用 `protenix-v2` 实测通过），推荐使用内置子命令 `levin-mcp colab`：
+可通过 `google-colab-cli`（`uv tool install google-colab-cli`）在 Colab GPU 会话上按需部署任意一个插件（通用读取 `.levin-plugin/plugin.json`），推荐使用内置子命令 `levin-mcp colab`：
 
 ```bash
-# 1. 一键部署（仅上传 ~1.4 MB 插件壳，venv/上游源码/模型权重全部在 Colab 会话内拉取）
+# 1. 一键部署（仅上传 ~0.2–1.4 MB 插件壳，venv/上游源码/开源权重全部在 Colab 会话内拉取）
 levin-mcp colab deploy protenix-v2 --session levin-protenix --gpu G4 \
   --release-archive /path/to/protenix-v2-release.tar.gz
+
+# 1b. 非开源/受许可限制权重（如 AlphaFold 3 的 af3.bin.zst）通过 SSH 流式上传并校验 SHA-256
+levin-mcp colab deploy alphafold3 --session levin-af3 --gpu G4 \
+  --release-archive /path/to/alphafold3-release.tar.gz \
+  --model-file /path/to/af3.bin.zst
+
+# 也可以单独补充上传本地模型文件、目录或压缩包（支持断点外的流式大文件，避免 colab upload 内存爆掉）
+levin-mcp colab upload-models alphafold3 -s levin-af3 --model-file /path/to/af3.bin.zst
+levin-mcp colab upload-models protenix-v2 -s levin-protenix --model-dir /path/to/models
 
 # 2. 启动单条 SSH 端口转发隧道（另一个终端可运行 levin-mcp serve/check --host 127.0.0.1）
 levin-mcp colab tunnel -s levin-protenix -p 8203
@@ -260,7 +269,10 @@ levin-mcp colab stop -s levin-protenix
 仓库中也保留了等价的独立脚本 `deploy/colab-setup.sh` 与 `deploy/colab-tunnel.sh`。
 
 实测注意事项：
+- **安装走 SSH 流式 `bash -s`（不走 `colab exec`）**：`colab exec` 走单队列 Jupyter kernel 且默认 30 秒静默超时，超时后不会终止远端进程；改走 SSH 流式执行可实时打印安装进度且避免阻塞 kernel。
+- **大权重上传走 SSH 流式传输（不走 `colab upload`）**：`google-colab-cli` 的 `colab upload` 会将整个文件读入内存并 base64 编码后单次 HTTP PUT，无法上传 ~1 GB 的 `af3.bin.zst` 或数 GB 模型。`--model-file` / `--model-dir` / `--model-archive` 与 `upload-models` 均通过 SSH 管道流式写入，支持临时 `.part` 原子重命名与 SHA-256 校验。
 - **无 `systemd --user`**：通过 `nohup env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy mcp-proxy ... --pass-environment` 后台启动，保持与 systemd 模板相同的环境变量语义。
-- **单 SSH 连接限制（HTTP 429）**：Colab 每个 runtime 同时只允许 1 个 `colab ssh` 连接；控制面操作使用 `colab exec`，数据面/端口转发独占 1 条 `colab ssh --proxy-mode --force`。
-- **GPU 选择**：`protenix-v2` 使用的 `torch 2.8.0+cu128` 同时支持 `T4`（`sm_75`，低成本验证）与 `G4`（`sm_120`，96 GB 显存，推荐生产）。
-- **端口参数确认**：`colab tunnel` 转发 `127.0.0.1:8203`，天然命中 `--allowed-host 127.0.0.1:*`。
+- **单 SSH 连接限制（HTTP 429）**：Colab 每个 runtime 同时只允许 1 个 `colab ssh` 连接；安装、上传模型与端口转发按顺序复用单条 `colab ssh --proxy-mode --force`。
+- **自动适配插件差异**：`levin-mcp colab deploy` 自动从 tarball 内 `.levin-plugin/plugin.json` 解析版本号、runtime key（含 `molprobity` / `pyrosetta`）、Python 版本（3.11 / 3.12）、依赖清单（0 pip 包如 `gromacs` 自动跳过）和全部 `install.steps`，并自动跳过不含 `download_models` 的插件（如 `gromacs`、`thermompnn`、`molprobity`、`pyrosetta`）。
+- **GPU 选择**：`protenix-v2` 等 `torch 2.8.0+cu128` 插件同时支持 `T4`（`sm_75`，低成本验证）与 `G4`（`sm_120`，96 GB 显存，推荐生产）。
+- **已实测通过插件**（Colab T4，全部 `STATUS: PASS`）：`proteinmpnn`（8201, 18 tools）、`ligandmpnn`（8202, 14 tools）、`protenix-v2`（8203, 8 tools）、`gromacs`（8205, 20 tools, micromamba CUDA）、`thermompnn`（8208, 8 tools）、`alphafold3`（8210, 8 tools, 本地 SSH 流式上传 `af3.bin.zst` + 原地 SHA-256 核验）。

@@ -37,12 +37,8 @@ from .bridge import BridgeError, exec_bridge
 from .colab import (
     ColabDeployConfig,
     ColabError,
-    DEFAULT_COLAB_CACHE_KEY,
     DEFAULT_COLAB_GPU,
     DEFAULT_COLAB_PLUGIN,
-    DEFAULT_COLAB_PLUGIN_VERSION,
-    DEFAULT_COLAB_RELEASE_HASH,
-    DEFAULT_COLAB_RUNTIME_SPEC_HASH,
     DEFAULT_COLAB_SESSION,
     DEFAULT_COLAB_SSH_KEY,
     DEFAULT_COLAB_WORKSPACE_DIR,
@@ -50,6 +46,7 @@ from .colab import (
     run_tunnel,
     show_status,
     stop_session,
+    upload_models_to_colab,
 )
 from .config import (
     ArtifactCLIOverrides,
@@ -484,13 +481,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_colab_deploy.add_argument("-p", "--port", type=int, help="Override mcp-proxy TCP port")
     p_colab_deploy.add_argument("-i", "--identity", dest="ssh_key", default=DEFAULT_COLAB_SSH_KEY, help=f"SSH private key path (default: {DEFAULT_COLAB_SSH_KEY})")
     p_colab_deploy.add_argument("--release-archive", required=True, help="Path to plugin release tarball (.tar.gz)")
-    p_colab_deploy.add_argument("--cache-key", default=DEFAULT_COLAB_CACHE_KEY, help=f"Plugin runtime cacheKey (default: {DEFAULT_COLAB_CACHE_KEY})")
-    p_colab_deploy.add_argument("--runtime-spec-hash", default=DEFAULT_COLAB_RUNTIME_SPEC_HASH, help=f"Plugin runtimeSpecHash (default: {DEFAULT_COLAB_RUNTIME_SPEC_HASH})")
-    p_colab_deploy.add_argument("--release-hash", default=DEFAULT_COLAB_RELEASE_HASH, help=f"Plugin release hash (default: {DEFAULT_COLAB_RELEASE_HASH})")
-    p_colab_deploy.add_argument("--plugin-version", default=DEFAULT_COLAB_PLUGIN_VERSION, help=f"Plugin version (default: {DEFAULT_COLAB_PLUGIN_VERSION})")
+    p_colab_deploy.add_argument("--cache-key", default="", help="Override plugin runtime cacheKey (auto-detected from plugin.json)")
+    p_colab_deploy.add_argument("--runtime-spec-hash", default="", help="Override plugin runtimeSpecHash (auto-derived from plugin.json)")
+    p_colab_deploy.add_argument("--release-hash", default="", help="Override plugin release hash (auto-detected from tarball)")
+    p_colab_deploy.add_argument("--plugin-version", default="", help="Override plugin version (auto-detected from plugin.json)")
     p_colab_deploy.add_argument("--workspace-dir", default=DEFAULT_COLAB_WORKSPACE_DIR, help=f"Remote workspace dir for download_models (default: {DEFAULT_COLAB_WORKSPACE_DIR})")
+    p_colab_deploy.add_argument("--model-file", action="append", default=[], dest="model_files", help="Local model file to stream over SSH into plugin model cache (repeatable, e.g. af3.bin.zst)")
+    p_colab_deploy.add_argument("--model-dir", default="", help="Local model directory to stream into plugin model cache via tar-over-SSH")
+    p_colab_deploy.add_argument("--model-archive", default="", help="Local model tar archive to stream and extract into plugin model cache")
+    p_colab_deploy.add_argument("--model-subdir", default="", help="Optional relative subdirectory inside plugin model cache")
     p_colab_deploy.add_argument("--no-create", action="store_true", help="Reuse an existing Colab session")
     p_colab_deploy.add_argument("--skip-models", action="store_true", help="Skip invoking download_models after startup")
+
+    p_colab_upload = colab_sub.add_parser(
+        "upload-models",
+        help="Stream local model weights/files into a plugin's Colab model cache over SSH",
+    )
+    p_colab_upload.add_argument("plugin", help="Plugin ID (e.g. alphafold3, protenix-v2)")
+    p_colab_upload.add_argument("-s", "--session", default=DEFAULT_COLAB_SESSION, help=f"Colab session name (default: {DEFAULT_COLAB_SESSION})")
+    p_colab_upload.add_argument("-i", "--identity", dest="ssh_key", default=DEFAULT_COLAB_SSH_KEY, help=f"SSH private key path (default: {DEFAULT_COLAB_SSH_KEY})")
+    p_colab_upload.add_argument("--model-file", action="append", default=[], dest="model_files", help="Local model file to upload (repeatable)")
+    p_colab_upload.add_argument("--model-dir", default="", help="Local model directory to stream via tar-over-SSH")
+    p_colab_upload.add_argument("--model-archive", default="", help="Local model tar archive to stream and extract")
+    p_colab_upload.add_argument("--model-subdir", default="", help="Optional relative subdirectory inside plugin model cache")
 
     p_colab_tunnel = colab_sub.add_parser(
         "tunnel",
@@ -1445,6 +1458,16 @@ def _cmd_colab(ns: argparse.Namespace) -> int:
         return stop_session(session=None if ns.stop_all else ns.session, stop_all=ns.stop_all)
     if action == "tunnel":
         return run_tunnel(session=ns.session, port=ns.port, ssh_key=ns.ssh_key)
+    if action == "upload-models":
+        return upload_models_to_colab(
+            plugin=ns.plugin,
+            session=ns.session,
+            ssh_key=ns.ssh_key,
+            model_files=tuple(ns.model_files or ()),
+            model_dir=ns.model_dir,
+            model_archive=ns.model_archive,
+            model_subdir=ns.model_subdir,
+        )
     if action == "deploy":
         config = ColabDeployConfig(
             session=ns.session,
@@ -1460,6 +1483,10 @@ def _cmd_colab(ns: argparse.Namespace) -> int:
             workspace_dir=ns.workspace_dir,
             create_session=not ns.no_create,
             download_models=not ns.skip_models,
+            model_files=tuple(ns.model_files or ()),
+            model_dir=ns.model_dir,
+            model_archive=ns.model_archive,
+            model_subdir=ns.model_subdir,
         )
         return deploy_to_colab(config)
     raise ColabError(f"Unknown colab action: {action}")
