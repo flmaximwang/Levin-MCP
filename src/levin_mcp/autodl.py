@@ -93,7 +93,11 @@ AUTODL_BASE_IMAGES: tuple[dict[str, Any], ...] = (
 
 AUTODL_GPU_SPECS: tuple[dict[str, str], ...] = (
     {"gpu_spec_uuid": "pro6000-p", "model": "PRO6000-96G", "tier": "性能型 (RTX PRO 6000 96 GB)"},
+    {"gpu_spec_uuid": "h800", "model": "H800-80G", "tier": "通用型"},
+    {"gpu_spec_uuid": "5090-p", "model": "5090-32G", "tier": "性能型 (RTX 5090 32 GB)"},
     {"gpu_spec_uuid": "v-48g", "model": "4090-48G", "tier": "通用型"},
+    {"gpu_spec_uuid": "4090D", "model": "4090D", "tier": "通用型"},
+    {"gpu_spec_uuid": "v-32g-p", "model": "4080(S)-32G", "tier": "性能型"},
     {"gpu_spec_uuid": "v-48g-350w", "model": "3090-48G", "tier": "通用型"},
 )
 
