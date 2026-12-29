@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import posixpath
+import shlex
 import sys
 import time
 from dataclasses import dataclass
@@ -20,11 +21,13 @@ from .artifacts import (
     DEFAULT_MAX_LIST_ENTRIES,
     FetchResult,
     HttpArtifactClient,
+    RemoteFileEntry,
     StatusInfo,
     create_artifact_server,
     extract_status_info,
     fetch_via_ssh,
     format_status_report,
+    has_glob,
     parse_allowed_roots,
     push_via_ssh,
     safe_local_relpath,
@@ -51,7 +54,7 @@ from .config import (
 from .plugins import PLUGIN_BY_NAME, UnknownPluginError
 from .rpc import MCPError, MCPHttpClient, extract_tool_payload
 
-SUBCOMMANDS = {"run", "list", "check", "tools", "call", "pull", "push", "status", "serve-artifacts", "snippet", "config"}
+SUBCOMMANDS = {"serve", "list", "check", "tools", "call", "pull", "push", "status", "serve-artifacts", "snippet", "config"}
 DEFAULT_STATUS_TOOL = "predict_structure_status"
 DEFAULT_JOB_ID_KEY = "job_id"
 
@@ -97,7 +100,7 @@ def normalize_argv(
     *,
     known_plugins: set[str] | None = None,
 ) -> list[str]:
-    """Support shorthand ``levin-mcp <plugin> [flags]`` by dispatching to ``run``."""
+    """Support shorthand ``levin-mcp <plugin> [flags]`` by dispatching to ``serve``."""
     args = list(argv)
     if not args:
         return args
@@ -106,7 +109,7 @@ def normalize_argv(
         return args
     plugins = known_plugins if known_plugins is not None else set(PLUGIN_BY_NAME)
     if first in plugins:
-        return ["run", *args]
+        return ["serve", *args]
     return args
 
 
@@ -134,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="levin-mcp",
         description=(
             "CLI client and stdio bridge for remote Levin Harness MCP plugin servers.\n"
-            "Shorthand: 'levin-mcp <plugin> [flags]' is equivalent to 'levin-mcp run <plugin> [flags]'."
+            "Shorthand: 'levin-mcp <plugin> [flags]' is equivalent to 'levin-mcp serve <plugin> [flags]'."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -142,13 +145,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", metavar="<command|plugin>")
 
-    # run
-    p_run = subparsers.add_parser(
-        "run",
+    # serve
+    p_serve_mcp = subparsers.add_parser(
+        "serve",
         help="Bridge a remote Levin MCP plugin over Streamable HTTP to local stdio via mcp-proxy",
     )
-    p_run.add_argument("plugin", help="Plugin ID (e.g. proteinmpnn, alphafold3)")
-    _add_connection_args(p_run, include_port_url=True, include_timeout=False)
+    p_serve_mcp.add_argument("plugin", help="Plugin ID (e.g. proteinmpnn, alphafold3)")
+    _add_connection_args(p_serve_mcp, include_port_url=True, include_timeout=False)
 
     # list
     p_list = subparsers.add_parser("list", help="List Levin plugins, ports, entry paths, and resolved URLs")
@@ -184,29 +187,32 @@ def build_parser() -> argparse.ArgumentParser:
     # pull
     p_pull = subparsers.add_parser(
         "pull",
-        help="Download remote output_dir artifacts via SSH (rsync/scp) or HTTP artifact server",
+        help="Download remote files, directories, globs, or output_dir artifacts via SSH or HTTP",
         description=(
             "Pull artifacts from a remote Levin server.\n\n"
             "Examples:\n"
             "  levin-mcp pull /srv/levin/outputs/job-123 -o ./job-123\n"
+            "  levin-mcp pull '/srv/levin/outputs/*.cif' '/srv/levin/outputs/*.json' -o ./out\n"
+            "  levin-mcp pull '/srv/levin/outputs/job-*' --exclude '*.log' -o ./jobs\n"
             "  levin-mcp pull alphafold3 job-123 -o ./job-123\n"
-            "  levin-mcp pull --plugin alphafold3 --job-id job-123 --via http -o ./job-123\n"
+            "  levin-mcp pull alphafold3 job-123 --file model.cif --file summary_confidence.json -o ./out\n"
             "  levin-mcp call alphafold3 predict_structure_status --args '{\"job_id\":\"job-123\"}' | levin-mcp pull --from-json - -o ./out"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_pull.add_argument(
-        "target",
-        nargs="?",
-        help="Remote output directory/file path, OR plugin ID when paired with <job_id>",
+        "targets",
+        nargs="*",
+        metavar="path|plugin job_id",
+        help="One or more remote paths/globs (or directories), OR '<plugin> <job_id>'",
     )
     p_pull.add_argument(
-        "job_id_pos",
-        nargs="?",
-        metavar="job_id",
-        help="Job ID (when first positional argument is a plugin ID)",
+        "--remote-path",
+        "--path",
+        action="append",
+        dest="remote_paths",
+        help="Explicit remote path or glob to pull (repeatable)",
     )
-    p_pull.add_argument("--remote-path", "--path", dest="remote_path", help="Explicit remote path to pull")
     p_pull.add_argument("--plugin", help="Plugin ID to query for output_dir via MCP status tool")
     p_pull.add_argument(
         "--status-tool",
@@ -227,7 +233,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="from_json",
         help="Resolve output_dir from a status JSON file (or '-' for stdin)",
     )
-    p_pull.add_argument("--file", dest="subfile", help="Pull only a single relative file inside output_dir")
+    p_pull.add_argument(
+        "--file",
+        action="append",
+        dest="subfiles",
+        help="Pull specific relative file(s) or glob(s) inside output_dir (repeatable)",
+    )
     p_pull.add_argument("-o", "--output", help="Local output directory or file path")
     p_pull.add_argument(
         "--via",
@@ -602,7 +613,7 @@ def run_plugin_check(target: ResolvedTarget) -> CheckResult:
     )
 
 
-def _cmd_run(ns: argparse.Namespace) -> int:
+def _cmd_serve(ns: argparse.Namespace) -> int:
     target = resolve_target(ns.plugin, cli=_overrides_from_ns(ns))
     exec_bridge(
         target.url,
@@ -781,10 +792,10 @@ def build_snippet_entries(
     token_env: str | None = None,
     no_verify_ssl: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Build MCP client server entries using ``levin-mcp run <plugin>``."""
+    """Build MCP client server entries using ``levin-mcp serve <plugin>``."""
     servers: dict[str, dict[str, Any]] = {}
     for plugin in plugin_names:
-        args = ["run", plugin]
+        args = ["serve", plugin]
         if host:
             args.extend(["--host", host])
         if token_env:
@@ -886,53 +897,65 @@ def _load_status_json(source: str) -> Any:
     return parsed
 
 
-def _resolve_fetch_source(
+def _resolve_fetch_sources(
     ns: argparse.Namespace,
     *,
     known_plugins: set[str],
     config_data: Mapping[str, Any],
-) -> tuple[str, str | None, StatusInfo | None]:
-    """Return ``(remote_path, plugin_name, status_info)`` for ``fetch``."""
+) -> tuple[list[str], str | None, StatusInfo | None]:
+    """Return ``(remote_paths, plugin_name, status_info)`` for ``pull``."""
     plugin_name: str | None = ns.plugin
     job_id: str | None = ns.job_id
-    explicit_remote: str | None = ns.remote_path
+    explicit_remotes: list[str] = list(ns.remote_paths or ())
+    targets: list[str] = list(ns.targets or ())
 
-    if ns.target is not None:
-        if ns.job_id_pos is not None:
-            if plugin_name:
-                raise ConfigError("Cannot specify both --plugin and positional <plugin> <job_id>")
+    if targets:
+        if (
+            len(targets) == 2
+            and not plugin_name
+            and not explicit_remotes
+            and ns.from_json is None
+            and targets[0] in known_plugins
+            and not has_glob(targets[0])
+            and "/" not in targets[0]
+        ):
             if job_id:
                 raise ConfigError("Cannot specify both --job-id and positional <job_id>")
-            plugin_name = ns.target
-            job_id = ns.job_id_pos
-        elif plugin_name:
+            plugin_name = targets[0]
+            job_id = targets[1]
+        elif len(targets) == 1 and plugin_name:
             if job_id:
                 raise ConfigError("Unexpected extra positional argument when --plugin and --job-id are set")
-            job_id = ns.target
-        elif ns.target in known_plugins and ns.from_json is None and explicit_remote is None:
+            job_id = targets[0]
+        elif (
+            len(targets) == 1
+            and targets[0] in known_plugins
+            and ns.from_json is None
+            and not explicit_remotes
+            and not has_glob(targets[0])
+            and "/" not in targets[0]
+        ):
             if not (ns.args_json or ns.args_file or job_id):
                 raise ConfigError(
-                    f"Plugin {ns.target!r} requires a job ID or status args, e.g. "
-                    f"'levin-mcp pull {ns.target} <job_id>' or '--args ...'"
+                    f"Plugin {targets[0]!r} requires a job ID or status args, e.g. "
+                    f"'levin-mcp pull {targets[0]} <job_id>' or '--args ...'"
                 )
-            plugin_name = ns.target
+            plugin_name = targets[0]
         else:
-            if explicit_remote:
-                raise ConfigError("Cannot specify both positional remote path and --remote-path")
-            explicit_remote = ns.target
+            explicit_remotes.extend(targets)
 
-    if explicit_remote and (plugin_name or ns.from_json or ns.args_json or ns.args_file):
-        raise ConfigError("Specify either a remote path OR --plugin/--from-json, not both")
+    if explicit_remotes and (plugin_name or ns.from_json or ns.args_json or ns.args_file):
+        raise ConfigError("Specify either remote path(s) OR --plugin/--from-json, not both")
 
-    if explicit_remote:
-        return explicit_remote, None, None
+    if explicit_remotes:
+        return explicit_remotes, None, None
 
     if ns.from_json is not None:
         if plugin_name:
             raise ConfigError("Cannot combine --from-json with --plugin")
         payload = _load_status_json(ns.from_json)
         info = extract_status_info(payload)
-        return info.output_dir, None, info
+        return [info.output_dir], None, info
 
     if plugin_name:
         arguments = _load_tool_args(ns)
@@ -951,10 +974,10 @@ def _resolve_fetch_source(
         if is_err:
             raise ArtifactError(f"{plugin_name}.{ns.status_tool} returned error: {payload}")
         info = extract_status_info(payload)
-        return info.output_dir, plugin_name, info
+        return [info.output_dir], plugin_name, info
 
     raise ConfigError(
-        "Missing artifact source. Pass a remote path, '<plugin> <job_id>', '--plugin <plugin> --args ...', or '--from-json <file|->'."
+        "Missing artifact source. Pass remote path(s)/glob(s), '<plugin> <job_id>', '--plugin <plugin> --args ...', or '--from-json <file|->'."
     )
 
 
@@ -962,7 +985,7 @@ def _cmd_pull(ns: argparse.Namespace) -> int:
     _, config_data, _ = load_config_file(ns.config_path)
     known_plugins = {spec.name for spec in all_plugin_specs(config_data)}
 
-    remote_path, plugin_name, status_info = _resolve_fetch_source(
+    base_paths, plugin_name, status_info = _resolve_fetch_sources(
         ns, known_plugins=known_plugins, config_data=config_data
     )
     if status_info and status_info.is_incomplete_or_failed:
@@ -971,15 +994,23 @@ def _cmd_pull(ns: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    is_single_file = bool(ns.single_file)
-    if ns.subfile:
-        rel = safe_local_relpath(ns.subfile)
-        remote_path = posixpath.join(remote_path.rstrip("/"), rel.as_posix())
-        is_single_file = True
+    subfiles = list(ns.subfiles or ())
+    if subfiles:
+        remote_specs: list[tuple[str, bool]] = []
+        for base in base_paths:
+            for sf in subfiles:
+                rel = safe_local_relpath(sf)
+                joined = posixpath.join(base.rstrip("/"), rel.as_posix())
+                remote_specs.append((joined, not has_glob(joined)))
+    else:
+        remote_specs = [(p, bool(ns.single_file) and not has_glob(p)) for p in base_paths]
 
     if ns.print_path:
         if ns.as_json:
-            out: dict[str, Any] = {"ok": True, "remote_path": remote_path}
+            out: dict[str, Any] = {
+                "ok": True,
+                "remote_path": remote_specs[0][0] if len(remote_specs) == 1 else [r for r, _ in remote_specs],
+            }
             if status_info:
                 if status_info.status is not None:
                     out["status"] = status_info.status
@@ -987,7 +1018,8 @@ def _cmd_pull(ns: argparse.Namespace) -> int:
                     out["job_id"] = status_info.job_id
             print(json.dumps(out, indent=2, ensure_ascii=False))
         else:
-            print(remote_path)
+            for r_path, _ in remote_specs:
+                print(r_path)
         return 0
 
     art_target = resolve_artifact_target(
@@ -996,37 +1028,64 @@ def _cmd_pull(ns: argparse.Namespace) -> int:
         config_data=config_data,
     )
     output_path = Path(ns.output).expanduser() if ns.output else None
+    is_multi = len(remote_specs) > 1
+    if is_multi and output_path is None:
+        output_path = Path(".")
 
-    if art_target.via == "http":
-        client = HttpArtifactClient(
-            art_target.artifact_url,
-            token=art_target.artifact_token,
-            timeout=art_target.timeout,
-            no_verify_ssl=art_target.no_verify_ssl,
-        )
-        result = client.fetch(
-            remote_path,
-            output=output_path,
-            include=ns.include,
-            exclude=ns.exclude,
-            dry_run=bool(ns.dry_run),
-            list_only=bool(ns.list_only),
-            use_archive=not bool(ns.no_archive),
-        )
+    results: list[FetchResult] = []
+    for r_path, is_single in remote_specs:
+        if art_target.via == "http":
+            client = HttpArtifactClient(
+                art_target.artifact_url,
+                token=art_target.artifact_token,
+                timeout=art_target.timeout,
+                no_verify_ssl=art_target.no_verify_ssl,
+            )
+            res = client.fetch(
+                r_path,
+                output=output_path,
+                include=ns.include,
+                exclude=ns.exclude,
+                dry_run=bool(ns.dry_run),
+                list_only=bool(ns.list_only),
+                use_archive=not bool(ns.no_archive),
+            )
+        else:
+            res = fetch_via_ssh(
+                r_path,
+                output=output_path,
+                host=art_target.ssh_host,
+                user=art_target.ssh_user,
+                port=art_target.ssh_port,
+                key=art_target.ssh_key,
+                tool=art_target.ssh_tool,
+                include=ns.include,
+                exclude=ns.exclude,
+                dry_run=bool(ns.dry_run),
+                list_only=bool(ns.list_only),
+                single_file=is_single and not is_multi,
+            )
+        results.append(res)
+
+    if len(results) == 1:
+        result = results[0]
     else:
-        result = fetch_via_ssh(
-            remote_path,
-            output=output_path,
-            host=art_target.ssh_host,
-            user=art_target.ssh_user,
-            port=art_target.ssh_port,
-            key=art_target.ssh_key,
-            tool=art_target.ssh_tool,
-            include=ns.include,
-            exclude=ns.exclude,
+        combined_files: list[RemoteFileEntry] = []
+        combined_warnings: list[str] = []
+        for r in results:
+            combined_files.extend(r.files)
+            combined_warnings.extend(r.warnings)
+        commands = [shlex.join(r.command) for r in results if r.command]
+        result = FetchResult(
+            via=results[0].via,
+            remote_path=", ".join(r.remote_path for r in results),
+            local_path=None if ns.list_only else str(output_path),
+            files=combined_files,
+            total_bytes=sum(r.total_bytes for r in results),
             dry_run=bool(ns.dry_run),
-            list_only=bool(ns.list_only),
-            single_file=is_single_file,
+            listed_only=bool(ns.list_only),
+            command=commands if (ns.dry_run and commands) else None,
+            warnings=combined_warnings,
         )
 
     if status_info:
@@ -1064,7 +1123,11 @@ def _cmd_pull(ns: argparse.Namespace) -> int:
     if result.dry_run:
         print(f"[dry-run] via={result.via} remote={result.remote_path} -> local={result.local_path}")
         if result.command:
-            print("Command:", " ".join(result.command))
+            if len(results) > 1:
+                for cmd in result.command:
+                    print("Command:", cmd)
+            else:
+                print("Command:", " ".join(result.command))
         if result.files:
             print(f"Would pull {len(result.files)} file(s) ({_format_bytes(result.total_bytes)}):")
             for entry in result.files:
@@ -1350,8 +1413,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
-        if ns.command == "run":
-            return _cmd_run(ns)
+        if ns.command == "serve":
+            return _cmd_serve(ns)
         if ns.command == "list":
             return _cmd_list(ns)
         if ns.command == "check":

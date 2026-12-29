@@ -103,17 +103,17 @@ no_verify_ssl = false
 
 ## 3. CLI 命令参考
 
-### 3.1 `run` 与简写：启动 stdio 桥接
+### 3.1 `serve` 与简写：启动 stdio 桥接
 
 ```bash
 # 标准写法
-levin-mcp run proteinmpnn --host <host>
+levin-mcp serve proteinmpnn --host <host>
 
-# 简写（等价于 levin-mcp run proteinmpnn ...）
+# 简写（等价于 levin-mcp serve proteinmpnn ...）
 levin-mcp proteinmpnn --host <host>
 
 # 覆盖端口 / 完整 URL / 开启鉴权 / 跳过自签名 TLS 校验
-levin-mcp run alphafold3 --url https://<host>:8210/mcp --token-env AF3_TOKEN --no-verify-ssl
+levin-mcp serve alphafold3 --url https://<host>:8210/mcp --token-env AF3_TOKEN --no-verify-ssl
 ```
 
 内部通过 `os.execvp` 直接替换为 `mcp-proxy --transport streamablehttp ... <url>`，无额外包装进程，信号与 stdio 流干净透传。
@@ -180,25 +180,30 @@ levin-mcp status --via http --artifact-url http://<host>:8220 --artifact-token-e
 - **路径一致性**：无论是 HTTP `tar.gz`、`rsync` 还是 `scp`，拉取目录时都会将远端目录内容直接放入 `-o <dest_dir>`；省略 `-o` 时默认保存到 `./<basename>`。
 
 ```bash
-# 1. 直接通过远端路径拉取（默认 SSH rsync/scp）
+# 1. 拉取目录、多个文件或通配符（SSH 下 rsync 和 scp 均支持目录、通配符与 --include/--exclude）
 levin-mcp pull /srv/levin/outputs/job-123 -o ./job-123 --host <host> --ssh-user <user>
+levin-mcp pull '/srv/levin/outputs/*.cif' '/srv/levin/outputs/*.json' -o ./out --host <host> --ssh-user <user>
+levin-mcp pull '/srv/levin/outputs/job-*' --exclude '*.log' -o ./jobs --host <host> --ssh-user <user>
+levin-mcp pull /srv/levin/outputs/job-123 --include '*.cif' --exclude 'debug*' -o ./out --host <host> --ssh-user <user>
 
 # 2. 传插件 + job_id，自动调用 predict_structure_status 解析 output_dir 并拉取
 levin-mcp pull alphafold3 job-123 -o ./job-123 --host <host> --ssh-user <user>
 
-# 3. 自定义状态工具与参数，或仅打印远端 output_dir 路径
+# 3. 支持可重复 --file 指定多个相对文件或通配符
+levin-mcp pull alphafold3 job-123 --file model.cif --file summary_confidence.json -o ./out --host <host> --ssh-user <user>
+
+# 4. 自定义状态工具与参数，或仅打印远端 output_dir 路径
 levin-mcp pull --plugin protenix-v2 --status-tool predict_structure_status --args '{"job_id":"job-123"}' --print-path --host <host>
 
-# 4. 配合 levin-mcp call 管道使用（支持普通 JSON 或 --raw MCP envelope）
+# 5. 配合 levin-mcp call 管道使用（支持普通 JSON 或 --raw MCP envelope）
 levin-mcp call alphafold3 predict_structure_status --host <host> --args '{"job_id":"job-123"}' \
   | levin-mcp pull --from-json - -o ./job-123 --host <host> --ssh-user <user>
 
-# 5. 使用 HTTP 产物服务（免 SSH）并支持过滤 / 预览 / 列表 / 单文件
+# 6. 使用 HTTP 产物服务（免 SSH）并支持过滤 / 预览 / 列表 / 单文件
 levin-mcp pull alphafold3 job-123 --via http --artifact-url http://<host>:8220 \
   --artifact-token-env LEVIN_ARTIFACTS_AUTH_TOKEN --list
 levin-mcp pull /srv/levin/outputs/job-123 --via http --artifact-url http://<host>:8220 \
   --artifact-token-env LEVIN_ARTIFACTS_AUTH_TOKEN --include '*.cif' --include '*.json' -o ./job-123
-levin-mcp pull alphafold3 job-123 --file summary_confidence.json -o ./summary_confidence.json --host <host> --ssh-user <user>
 levin-mcp pull /srv/levin/outputs/job-123 --dry-run --json --host <host> --ssh-user <user>
 ```
 
@@ -243,8 +248,8 @@ levin-mcp snippet --format json proteinmpnn
 使用 CLI 添加（或粘贴 `levin-mcp snippet --format json` 到 `.mcp.json` / `~/.claude.json`）：
 
 ```bash
-claude mcp add levin-proteinmpnn -- levin-mcp run proteinmpnn --host <host>
-claude mcp add levin-alphafold3 -- levin-mcp run alphafold3 --host <host>
+claude mcp add levin-proteinmpnn -- levin-mcp serve proteinmpnn --host <host>
+claude mcp add levin-alphafold3 -- levin-mcp serve alphafold3 --host <host>
 ```
 
 或在项目 `.mcp.json` 中声明：
@@ -254,11 +259,11 @@ claude mcp add levin-alphafold3 -- levin-mcp run alphafold3 --host <host>
   "mcpServers": {
     "levin-proteinmpnn": {
       "command": "levin-mcp",
-      "args": ["run", "proteinmpnn", "--host", "<host>"]
+      "args": ["serve", "proteinmpnn", "--host", "<host>"]
     },
     "levin-alphafold3": {
       "command": "levin-mcp",
-      "args": ["run", "alphafold3", "--host", "<host>"]
+      "args": ["serve", "alphafold3", "--host", "<host>"]
     }
   }
 }
@@ -271,11 +276,11 @@ claude mcp add levin-alphafold3 -- levin-mcp run alphafold3 --host <host>
 ```toml
 [mcp_servers."levin-proteinmpnn"]
 command = "levin-mcp"
-args = ["run", "proteinmpnn", "--host", "<host>"]
+args = ["serve", "proteinmpnn", "--host", "<host>"]
 
 [mcp_servers."levin-alphafold3"]
 command = "levin-mcp"
-args = ["run", "alphafold3", "--host", "<host>"]
+args = ["serve", "alphafold3", "--host", "<host>"]
 ```
 
 ### Cursor (`.cursor/mcp.json` 或 `~/.cursor/mcp.json`)
@@ -285,7 +290,7 @@ args = ["run", "alphafold3", "--host", "<host>"]
   "mcpServers": {
     "levin-proteinmpnn": {
       "command": "levin-mcp",
-      "args": ["run", "proteinmpnn", "--host", "<host>"]
+      "args": ["serve", "proteinmpnn", "--host", "<host>"]
     }
   }
 }
@@ -295,7 +300,7 @@ args = ["run", "alphafold3", "--host", "<host>"]
 
 在 Orca 的 MCP 服务器配置中新增 stdio 类型服务器：
 - **Command**: `levin-mcp`（若 GUI 未继承 `~/.local/bin` 到 `PATH`，可使用绝对路径 `~/.local/bin/levin-mcp`）
-- **Args**: `["run", "proteinmpnn", "--host", "<host>"]`（或简写 `["proteinmpnn", "--host", "<host>"]`）
+- **Args**: `["serve", "proteinmpnn", "--host", "<host>"]`（或简写 `["proteinmpnn", "--host", "<host>"]`）
 - 如服务端开启了鉴权，在环境变量中注入对应令牌变量并在 Args 中增加 `"--token-env", "MCP_PROXY_AUTH_TOKEN"`。
 
 ---

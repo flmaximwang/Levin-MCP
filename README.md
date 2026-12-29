@@ -6,7 +6,7 @@
 本地 MCP 客户端 (Claude Code / Codex / Cursor / Orca)
     │  stdio JSON-RPC
     ▼
-levin-mcp run <plugin>  (或简写: levin-mcp <plugin>)
+levin-mcp serve <plugin>  (或简写: levin-mcp <plugin>)
     │  exec mcp-proxy --transport streamablehttp
     ▼  Streamable HTTP (/mcp)
 远程 GPU 服务器 systemd: levin-mcp-http@<plugin>.service
@@ -20,7 +20,7 @@ Levin 插件 venv + mcp/{runner,pyrosetta,molprobity}/server.py
 - **服务端一键模板**：提供开箱即用的 `systemd --user` 模板单元、`.env` 示例与自动扫描脚本 `deploy/generate-env.py`（默认只读 dry-run）。
 - **规避核心深坑**：systemd 模板已内置 `--pass-environment`（避免 `mcp-proxy` 丢弃 `LEVIN_PLUGIN_*` 导致静默回退 `/tmp` 或 `KeyError`）与 `UnsetEnvironment`（避免本地插件继承代理变量）。
 - **极简客户端工具 (`levin-mcp`)**：仅依赖 `mcp-proxy>=0.15.3` 与 Python 3.11+ 标准库，支持：
-  - `levin-mcp run <plugin>` / `levin-mcp <plugin>`：本地 stdio 桥接远程 Streamable HTTP `/mcp`
+  - `levin-mcp serve <plugin>` / `levin-mcp <plugin>`：本地 stdio 桥接远程 Streamable HTTP `/mcp`
   - `levin-mcp check`：端到端校验 `initialize` → `tools/list` → `health` → `preflight`（及 `model_readiness`）
   - `levin-mcp status`：查看远端 GPU 显存/利用率/温度/功耗、CPU/内存/磁盘余量，以及运行中的 Levin/GPU 进程与活跃 `job_id`
   - `levin-mcp pull` / `push`：拉取远端 `output_dir` 产物或上传本地 workspace 输入文件（默认 SSH `rsync`/`scp` 零服务端改造，也支持可选 HTTP 服务 `levin-mcp serve-artifacts`）
@@ -112,12 +112,13 @@ Levin 插件 venv + mcp/{runner,pyrosetta,molprobity}/server.py
    # 上传本地输入文件/目录到远端 workspace
    levin-mcp push ./input.cif /srv/levin/workspaces/job-1/input.cif --host <host> --ssh-user <user>
 
-   # 拉取远端产物（直接指定路径，或通过 predict_structure_status 自动解析 output_dir）
+   # 拉取远端产物（目录、通配符、多文件，或通过 predict_structure_status 自动解析 output_dir）
    levin-mcp pull /srv/levin/outputs/job-123 -o ./job-123 --host <host> --ssh-user <user>
+   levin-mcp pull '/srv/levin/outputs/*.cif' '/srv/levin/outputs/*.json' -o ./out --host <host> --ssh-user <user>
    levin-mcp pull alphafold3 job-123 -o ./job-123 --host <host> --via http --artifact-token-env LEVIN_ARTIFACTS_AUTH_TOKEN
 
    # 作为 stdio MCP server 运行（两种写法等价）
-   levin-mcp run proteinmpnn --host <host>
+   levin-mcp serve proteinmpnn --host <host>
    levin-mcp proteinmpnn --host <host>
 
    # 生成 Claude Code / Cursor / Orca (JSON) 或 Codex (TOML) 配置片段

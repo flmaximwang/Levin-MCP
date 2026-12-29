@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import glob as glob_mod
 import hmac
 import http.server
 import io
@@ -1618,6 +1619,85 @@ def choose_ssh_tool(preferred: str = "auto") -> str:
     raise ArtifactError("Neither 'rsync' nor 'scp' was found on PATH for SSH artifact fetch")
 
 
+def has_glob(raw_path: str) -> bool:
+    """Return True if ``raw_path`` contains shell/POSIX glob wildcards."""
+    return glob_mod.has_magic(raw_path)
+
+
+def split_remote_glob(remote_path: str) -> tuple[str, str]:
+    """Split a POSIX remote path containing glob wildcards into ``(base_dir, pattern)``.
+
+    Examples:
+      - ``"/srv/out/*.cif"`` -> ``("/srv/out", "*.cif")``
+      - ``"/srv/out/models/*.cif"`` -> ``("/srv/out/models", "*.cif")``
+      - ``"/srv/out/job-*/*.json"`` -> ``("/srv/out", "job-*/*.json")``
+      - ``"/srv/out/job-*"`` -> ``("/srv/out", "job-*")``
+    """
+    cleaned = remote_path.rstrip("/")
+    if not cleaned:
+        return "/", "*"
+    is_abs = cleaned.startswith("/")
+    parts = [p for p in cleaned.split("/") if p]
+    split_idx = len(parts)
+    for idx, part in enumerate(parts):
+        if has_glob(part):
+            split_idx = idx
+            break
+    if split_idx == 0:
+        base = "/" if is_abs else "."
+    else:
+        base = ("/" if is_abs else "") + "/".join(parts[:split_idx])
+    pattern = "/".join(parts[split_idx:])
+    return base, pattern
+
+
+def _append_rsync_filters(
+    argv: list[str],
+    *,
+    include: Sequence[str] | None = None,
+    exclude: Sequence[str] | None = None,
+    glob_pattern: str | None = None,
+) -> None:
+    """Append rsync filter rules in correct first-match-wins order."""
+    if glob_pattern:
+        pat = glob_pattern.strip("/")
+        argv.append("--prune-empty-dirs")
+        if "/" in pat:
+            # Nested glob like "job-*/*.cif" or "**/*.cif"
+            argv.append("--include=*/")
+            for ex in (exclude or ()):
+                argv.extend(["--exclude", ex])
+            argv.extend(["--include", pat])
+            if include:
+                for inc in include:
+                    argv.extend(["--include", inc])
+            argv.append("--exclude=*")
+        else:
+            # Single-segment glob like "*.cif" or "job-*"
+            for ex in (exclude or ()):
+                argv.extend(["--exclude", ex])
+            if include:
+                argv.append(f"--include={pat}/")
+                for inc in include:
+                    argv.extend(["--include", inc])
+            else:
+                argv.extend(["--include", pat, "--include", f"{pat}/", "--include", f"{pat}/**"])
+            argv.append("--exclude=*")
+        return
+
+    if include:
+        argv.append("--prune-empty-dirs")
+        argv.append("--include=*/")
+        for ex in (exclude or ()):
+            argv.extend(["--exclude", ex])
+        for inc in include:
+            argv.extend(["--include", inc])
+        argv.append("--exclude=*")
+    elif exclude:
+        for ex in exclude:
+            argv.extend(["--exclude", ex])
+
+
 def build_rsync_argv(
     remote_path: str,
     local_dest: str,
@@ -1628,6 +1708,7 @@ def build_rsync_argv(
     key: str | None = None,
     include: Sequence[str] | None = None,
     exclude: Sequence[str] | None = None,
+    glob_pattern: str | None = None,
     dry_run: bool = False,
     list_only: bool = False,
     trailing_slash: bool = True,
@@ -1644,20 +1725,18 @@ def build_rsync_argv(
         ssh_cmd = " ".join(["ssh", *(shlex.quote(o) for o in ssh_opts)])
         argv.extend(["-e", ssh_cmd])
 
-    if include:
-        argv.append("--include=*/")
-        for pat in include:
-            argv.extend(["--include", pat])
-        for pat in (exclude or ()):
-            argv.extend(["--exclude", pat])
-        argv.append("--exclude=*")
-    elif exclude:
-        for pat in exclude:
-            argv.extend(["--exclude", pat])
+    _append_rsync_filters(
+        argv,
+        include=include,
+        exclude=exclude,
+        glob_pattern=glob_pattern,
+    )
 
     remote_spec = _format_ssh_remote_host(host, user)
     normalized_remote = remote_path.rstrip("/")
-    if trailing_slash and normalized_remote:
+    if not normalized_remote and remote_path.startswith("/"):
+        normalized_remote = "/"
+    elif trailing_slash and normalized_remote:
         normalized_remote = f"{normalized_remote}/"
     argv.append(f"{remote_spec}:{shlex.quote(normalized_remote)}")
     if not list_only:
@@ -1757,6 +1836,144 @@ def _merge_tree(src_root: Path, dest_root: Path) -> None:
             shutil.move(str(item), str(target))
 
 
+_REMOTE_LIST_FILES_PROBE = r"""
+import fnmatch, glob, json, os, posixpath
+from pathlib import Path
+
+cfg = json.loads(os.environ.get("LEVIN_LIST_CFG", "{}"))
+raw_path = cfg["path"]
+includes = cfg.get("include") or []
+excludes = cfg.get("exclude") or []
+base_dir_override = cfg.get("base_dir")
+
+def _match(rel):
+    p = rel.replace("\\", "/").lstrip("/")
+    name = posixpath.basename(p)
+    if includes and not any(fnmatch.fnmatch(p, pat) or fnmatch.fnmatch(name, pat) for pat in includes):
+        return False
+    if excludes and any(fnmatch.fnmatch(p, pat) or fnmatch.fnmatch(name, pat) for pat in excludes):
+        return False
+    return True
+
+def _add_file(fp, rel, out, seen):
+    try:
+        if fp.is_symlink():
+            return
+        st = fp.stat(follow_symlinks=False)
+    except OSError:
+        return
+    if not fp.is_file():
+        return
+    if not _match(rel):
+        return
+    rp = str(fp)
+    if rp in seen:
+        return
+    seen.add(rp)
+    out.append({"path": rel, "remote_path": rp, "size": st.st_size, "mtime": st.st_mtime})
+
+out = []
+seen = set()
+expanded = sorted(glob.glob(raw_path, recursive=True)) if glob.has_magic(raw_path) else [raw_path]
+if not expanded:
+    print(json.dumps({"ok": True, "files": [], "base_dir": base_dir_override}))
+    raise SystemExit(0)
+
+is_magic = glob.has_magic(raw_path)
+base_path = Path(base_dir_override).expanduser() if base_dir_override else None
+for item in expanded:
+    p = Path(item).expanduser()
+    if not p.exists():
+        continue
+    if p.is_file():
+        if is_magic and base_path is not None:
+            try:
+                rel = p.relative_to(base_path).as_posix()
+            except ValueError:
+                rel = p.name
+        else:
+            rel = p.name
+        _add_file(p, rel, out, seen)
+    elif p.is_dir():
+        rel_root = base_path if (is_magic and base_path is not None) else p
+        for cur, dirs, files in os.walk(p, followlinks=False):
+            cur_p = Path(cur)
+            dirs[:] = sorted(d for d in dirs if not (cur_p / d).is_symlink())
+            for fn in sorted(files):
+                fp = cur_p / fn
+                try:
+                    rel = fp.relative_to(rel_root).as_posix()
+                except ValueError:
+                    rel = fp.name
+                _add_file(fp, rel, out, seen)
+
+print(json.dumps({"ok": True, "files": out, "base_dir": str(base_path) if base_path else None}))
+"""
+
+
+def list_via_ssh(
+    remote_path: str,
+    *,
+    host: str,
+    user: str | None = None,
+    port: int | None = None,
+    key: str | None = None,
+    include: Sequence[str] | None = None,
+    exclude: Sequence[str] | None = None,
+    timeout: float = 30.0,
+) -> list[tuple[RemoteFileEntry, str]]:
+    """Expand a remote path, directory, or glob over SSH.
+
+    Returns ``[(RemoteFileEntry(path=rel_path, size=..., mtime=...), abs_remote_path), ...]``.
+    """
+    if not shutil.which("ssh"):
+        raise ArtifactError("'ssh' executable was not found on PATH")
+    base_dir = split_remote_glob(remote_path)[0] if has_glob(remote_path) else None
+    cfg_json = json.dumps(
+        {
+            "path": remote_path,
+            "include": list(include or ()),
+            "exclude": list(exclude or ()),
+            "base_dir": base_dir,
+        }
+    )
+    argv = [
+        "ssh",
+        *_build_ssh_options(port=port, key=key),
+        _format_ssh_remote_host(host, user),
+        f"LEVIN_LIST_CFG={shlex.quote(cfg_json)} python3 -",
+    ]
+    proc = subprocess.run(
+        argv,
+        input=_REMOTE_LIST_FILES_PROBE,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        raise ArtifactError(f"SSH remote file expansion failed (exit {proc.returncode}): {err}")
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ArtifactError(f"Failed to parse SSH file list JSON: {exc}") from exc
+    items: list[tuple[RemoteFileEntry, str]] = []
+    for raw in payload.get("files", []):
+        if isinstance(raw, Mapping) and raw.get("path") and raw.get("remote_path"):
+            items.append(
+                (
+                    RemoteFileEntry(
+                        path=str(raw["path"]),
+                        size=int(raw.get("size", 0)),
+                        mtime=float(raw["mtime"]) if raw.get("mtime") is not None else None,
+                    ),
+                    str(raw["remote_path"]),
+                )
+            )
+    return items
+
+
 def fetch_via_ssh(
     remote_path: str,
     output: Path | None = None,
@@ -1772,28 +1989,24 @@ def fetch_via_ssh(
     list_only: bool = False,
     single_file: bool = False,
 ) -> FetchResult:
-    """Fetch or list remote artifacts over SSH using ``rsync`` (preferred) or ``scp``."""
+    """Fetch or list remote file(s), directory, or glob over SSH (``rsync`` or ``scp``)."""
     chosen = choose_ssh_tool(tool)
-    if (include or exclude) and chosen != "rsync":
-        raise ArtifactError(
-            "--include/--exclude filters over SSH require 'rsync' (install rsync or use --via http)"
-        )
-    if list_only and chosen != "rsync":
-        raise ArtifactError(
-            "--list over SSH requires 'rsync' (install rsync or use --via http)"
-        )
-
-    dest = output if output is not None else Path(remote_basename(remote_path))
+    is_glob = has_glob(remote_path)
+    glob_base, glob_pattern = split_remote_glob(remote_path) if is_glob else (remote_path, None)
+    default_name = remote_basename(glob_base if is_glob else remote_path)
+    dest = output if output is not None else Path(default_name)
 
     if chosen == "rsync":
-        local_arg = str(_resolve_single_file_dest(output, remote_path)) if single_file else f"{str(dest).rstrip(os.sep)}/"
-        if not list_only and not dry_run and not single_file:
+        use_file_dest = single_file and not is_glob
+        local_arg = str(_resolve_single_file_dest(output, remote_path)) if use_file_dest else f"{str(dest).rstrip(os.sep)}/"
+        if not list_only and not dry_run and not use_file_dest:
             dest.mkdir(parents=True, exist_ok=True)
-        elif not list_only and not dry_run and single_file:
+        elif not list_only and not dry_run and use_file_dest:
             Path(local_arg).parent.mkdir(parents=True, exist_ok=True)
 
+        rsync_remote = glob_base if is_glob else remote_path
         argv = build_rsync_argv(
-            remote_path,
+            rsync_remote,
             local_arg,
             host=host,
             user=user,
@@ -1801,9 +2014,10 @@ def fetch_via_ssh(
             key=key,
             include=include,
             exclude=exclude,
+            glob_pattern=glob_pattern,
             dry_run=dry_run,
             list_only=list_only,
-            trailing_slash=not single_file,
+            trailing_slash=(is_glob or not use_file_dest),
         )
         if dry_run and not list_only:
             return FetchResult(
@@ -1831,17 +2045,80 @@ def fetch_via_ssh(
                 command=argv,
             )
 
-        entries, total = _scan_local_dir(Path(local_arg) if single_file else dest)
+        entries, total = _scan_local_dir(Path(local_arg) if use_file_dest else dest)
         return FetchResult(
             via="ssh:rsync",
             remote_path=remote_path,
-            local_path=str(Path(local_arg) if single_file else dest),
+            local_path=str(Path(local_arg) if use_file_dest else dest),
             files=entries,
             total_bytes=total,
             command=argv,
         )
 
-    # scp path
+    # scp path: supports globs, --include/--exclude, and --list via read-only SSH resolver
+    if is_glob or include or exclude or list_only:
+        matched = list_via_ssh(
+            remote_path,
+            host=host,
+            user=user,
+            port=port,
+            key=key,
+            include=include,
+            exclude=exclude,
+        )
+        entries = [entry for entry, _ in matched]
+        total_matched = sum(e.size for e in entries)
+        if list_only or dry_run:
+            return FetchResult(
+                via="ssh:scp",
+                remote_path=remote_path,
+                local_path=None if list_only else str(dest),
+                files=entries,
+                total_bytes=total_matched,
+                dry_run=dry_run,
+                listed_only=list_only,
+            )
+        if not matched:
+            return FetchResult(
+                via="ssh:scp",
+                remote_path=remote_path,
+                local_path=str(dest),
+                files=[],
+                total_bytes=0,
+                warnings=[f"No remote files matched: {remote_path}"],
+            )
+        dest.mkdir(parents=True, exist_ok=True)
+        dest_root = dest.resolve()
+        last_argv: list[str] | None = None
+        for entry, abs_remote in matched:
+            rel = safe_local_relpath(entry.path)
+            local_file = (dest_root / Path(*rel.parts)).resolve()
+            if local_file != dest_root and dest_root not in local_file.parents:
+                raise ArtifactSecurityError(f"Refusing to write outside destination directory: {entry.path!r}")
+            local_file.parent.mkdir(parents=True, exist_ok=True)
+            argv = build_scp_argv(
+                abs_remote,
+                str(local_file),
+                host=host,
+                user=user,
+                port=port,
+                key=key,
+                recursive=False,
+            )
+            last_argv = argv
+            proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip()
+                raise ArtifactError(f"scp failed for {abs_remote} (exit {proc.returncode}): {err}")
+        return FetchResult(
+            via="ssh:scp",
+            remote_path=remote_path,
+            local_path=str(dest),
+            files=entries,
+            total_bytes=total_matched,
+            command=last_argv,
+        )
+
     if single_file:
         target_file = _resolve_single_file_dest(output, remote_path)
         argv = build_scp_argv(
@@ -1962,16 +2239,7 @@ def build_rsync_push_argv(
         ssh_cmd = " ".join(["ssh", *(shlex.quote(o) for o in ssh_opts)])
         argv.extend(["-e", ssh_cmd])
 
-    if include:
-        argv.append("--include=*/")
-        for pat in include:
-            argv.extend(["--include", pat])
-        for pat in (exclude or ()):
-            argv.extend(["--exclude", pat])
-        argv.append("--exclude=*")
-    elif exclude:
-        for pat in exclude:
-            argv.extend(["--exclude", pat])
+    _append_rsync_filters(argv, include=include, exclude=exclude)
 
     src_arg = f"{local_path.rstrip(os.sep)}/" if is_dir else local_path
     remote_spec = _format_ssh_remote_host(host, user)

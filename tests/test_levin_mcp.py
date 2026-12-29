@@ -391,7 +391,7 @@ class BridgeAndCliTests(unittest.TestCase):
     def test_shorthand_normalize_argv(self) -> None:
         self.assertEqual(
             normalize_argv(["proteinmpnn", "--host", "127.0.0.1"]),
-            ["run", "proteinmpnn", "--host", "127.0.0.1"],
+            ["serve", "proteinmpnn", "--host", "127.0.0.1"],
         )
         self.assertEqual(
             normalize_argv(["check", "proteinmpnn"]),
@@ -407,7 +407,7 @@ class BridgeAndCliTests(unittest.TestCase):
         )
         self.assertEqual(
             entries["levin-proteinmpnn"]["args"],
-            ["run", "proteinmpnn", "--host", "192.0.2.1", "--token-env", "MCP_PROXY_AUTH_TOKEN"],
+            ["serve", "proteinmpnn", "--host", "192.0.2.1", "--token-env", "MCP_PROXY_AUTH_TOKEN"],
         )
         toml_out = render_snippet_toml(entries)
         self.assertIn('[mcp_servers."levin-alphafold3"]', toml_out)

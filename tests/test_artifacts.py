@@ -6,6 +6,8 @@ import contextlib
 import http.server
 import io
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -32,6 +34,7 @@ from levin_mcp.artifacts import (
     _parse_nvidia_smi_gpus,
     _parse_nvidia_smi_procs,
     _parse_rsync_list_output,
+    _REMOTE_LIST_FILES_PROBE,
     _REMOTE_STATUS_PROBE,
     _scan_active_jobs,
     build_rsync_argv,
@@ -43,9 +46,11 @@ from levin_mcp.artifacts import (
     extract_status_info,
     fetch_via_ssh,
     format_status_report,
+    has_glob,
     matches_filters,
     push_via_ssh,
     safe_local_relpath,
+    split_remote_glob,
     status_via_ssh,
     validate_remote_path,
 )
@@ -641,6 +646,178 @@ class SshTransferAndStatusTests(unittest.TestCase):
         self.assertIn("levin-mcp serve-artifacts", unit)
         self.assertIn("UnsetEnvironment=", unit)
         self.assertIn("artifacts.env", unit)
+
+    def test_split_remote_glob_and_rsync_glob_argv(self) -> None:
+        self.assertTrue(has_glob("/srv/out/*.cif"))
+        self.assertFalse(has_glob("/srv/out/job-1"))
+        self.assertEqual(split_remote_glob("/srv/out/*.cif"), ("/srv/out", "*.cif"))
+        self.assertEqual(split_remote_glob("/srv/out/models/*.cif"), ("/srv/out/models", "*.cif"))
+        self.assertEqual(split_remote_glob("/srv/out/job-*/*.json"), ("/srv/out", "job-*/*.json"))
+        self.assertEqual(split_remote_glob("/srv/out/job-*"), ("/srv/out", "job-*"))
+        self.assertEqual(split_remote_glob("*.cif"), (".", "*.cif"))
+
+        argv = build_rsync_argv(
+            "/srv/out",
+            "./jobs/",
+            host="10.0.0.5",
+            user="bio",
+            glob_pattern="job-*",
+            exclude=["*.log"],
+        )
+        self.assertIn("--prune-empty-dirs", argv)
+        # --exclude MUST appear before --include so excludes take precedence in rsync
+        self.assertLess(argv.index("--exclude"), argv.index("--include"))
+        self.assertEqual(argv[-3], "--exclude=*")
+
+        # Real local rsync filter verification (no SSH needed)
+        if shutil.which("rsync"):
+            with tempfile.TemporaryDirectory() as td:
+                src = Path(td) / "src"
+                (src / "job-1").mkdir(parents=True)
+                (src / "job-2").mkdir(parents=True)
+                (src / "other").mkdir(parents=True)
+                (src / "top.cif").write_text("top", encoding="utf-8")
+                (src / "top.txt").write_text("txt", encoding="utf-8")
+                (src / "job-1" / "model.cif").write_text("m1", encoding="utf-8")
+                (src / "job-1" / "debug.log").write_text("log", encoding="utf-8")
+                (src / "job-2" / "summary.json").write_text("{}", encoding="utf-8")
+                (src / "other" / "skip.cif").write_text("skip", encoding="utf-8")
+
+                # 1) Top-level glob: *.cif (must NOT pull job-1/model.cif or other/skip.cif)
+                dst1 = Path(td) / "dst1"
+                dst1.mkdir()
+                cmd1 = build_rsync_argv(str(src), f"{dst1}/", host="h", glob_pattern="*.cif")
+                # Replace remote host:path with local path for direct rsync verification
+                cmd1[-2] = f"{src}/"
+                r1 = subprocess.run(cmd1, capture_output=True, text=True, check=False)
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                self.assertTrue((dst1 / "top.cif").is_file())
+                self.assertFalse((dst1 / "top.txt").exists())
+                self.assertFalse((dst1 / "job-1").exists())
+
+                # 2) Directory glob + exclude: job-* excluding *.log
+                dst2 = Path(td) / "dst2"
+                dst2.mkdir()
+                cmd2 = build_rsync_argv(str(src), f"{dst2}/", host="h", glob_pattern="job-*", exclude=["*.log"])
+                cmd2[-2] = f"{src}/"
+                r2 = subprocess.run(cmd2, capture_output=True, text=True, check=False)
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assertTrue((dst2 / "job-1" / "model.cif").is_file())
+                self.assertTrue((dst2 / "job-2" / "summary.json").is_file())
+                self.assertFalse((dst2 / "job-1" / "debug.log").exists())
+                self.assertFalse((dst2 / "other").exists())
+
+    def test_remote_list_files_probe_and_scp_glob_pull(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            (src / "job-1").mkdir(parents=True)
+            (src / "job-2").mkdir(parents=True)
+            (src / "other").mkdir(parents=True)
+            (src / "top.cif").write_text("top", encoding="utf-8")
+            (src / "job-1" / "a.cif").write_text("a1", encoding="utf-8")
+            (src / "job-1" / "b.log").write_text("lg", encoding="utf-8")
+            (src / "job-2" / "c.json").write_text("{}", encoding="utf-8")
+            (src / "other" / "skip.cif").write_text("sk", encoding="utf-8")
+
+            # Run _REMOTE_LIST_FILES_PROBE locally for glob "job-*" excluding *.log
+            env = {
+                **os.environ,
+                "LEVIN_LIST_CFG": json.dumps(
+                    {
+                        "path": f"{src}/job-*",
+                        "include": [],
+                        "exclude": ["*.log"],
+                        "base_dir": str(src),
+                    }
+                ),
+            }
+            proc = subprocess.run(
+                [sys.executable, "-"],
+                input=_REMOTE_LIST_FILES_PROBE,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            rels = sorted(item["path"] for item in payload["files"])
+            self.assertEqual(rels, ["job-1/a.cif", "job-2/c.json"])
+
+            # Verify scp glob pull preserves relative paths via mocked list_via_ssh + subprocess
+            dest = Path(td) / "scp-out"
+            from levin_mcp.artifacts import RemoteFileEntry
+
+            matched_entries = [
+                (RemoteFileEntry(path="job-1/a.cif", size=2), f"{src}/job-1/a.cif"),
+                (RemoteFileEntry(path="job-2/c.json", size=2), f"{src}/job-2/c.json"),
+            ]
+            with (
+                mock.patch("levin_mcp.artifacts.choose_ssh_tool", return_value="scp"),
+                mock.patch("levin_mcp.artifacts.list_via_ssh", return_value=matched_entries),
+                mock.patch(
+                    "levin_mcp.artifacts.subprocess.run",
+                    side_effect=lambda argv, **kw: (
+                        Path(argv[-1]).write_text("ok", encoding="utf-8") and None
+                        or subprocess.CompletedProcess(argv, 0, "", "")
+                    ),
+                ),
+            ):
+                res = fetch_via_ssh(f"{src}/job-*", dest, host="10.0.0.5", user="bio", exclude=["*.log"])
+            self.assertEqual(res.via, "ssh:scp")
+            self.assertTrue((dest / "job-1" / "a.cif").is_file())
+            self.assertTrue((dest / "job-2" / "c.json").is_file())
+
+    def test_cli_pull_multiple_paths_and_repeatable_file(self) -> None:
+        with mock.patch("levin_mcp.artifacts.choose_ssh_tool", return_value="rsync"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main(
+                    [
+                        "pull",
+                        "/srv/out/*.cif",
+                        "/srv/out/*.json",
+                        "-o",
+                        "./local-out",
+                        "--host",
+                        "10.0.0.5",
+                        "--ssh-user",
+                        "bio",
+                        "--dry-run",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertTrue(data["ok"])
+            self.assertEqual(len(data["command"]), 2)
+            self.assertIn("*.cif", data["command"][0])
+            self.assertIn("*.json", data["command"][1])
+
+            status_buf = io.StringIO()
+            with tempfile.TemporaryDirectory() as td:
+                sf = Path(td) / "status.json"
+                sf.write_text(json.dumps({"output_dir": "/srv/out/job-9"}), encoding="utf-8")
+                with contextlib.redirect_stdout(status_buf):
+                    rc2 = cli_main(
+                        [
+                            "pull",
+                            "--from-json",
+                            str(sf),
+                            "--file",
+                            "model.cif",
+                            "--file",
+                            "summary_confidence.json",
+                            "--print-path",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc2, 0)
+                p2 = json.loads(status_buf.getvalue())
+                self.assertEqual(
+                    p2["remote_path"],
+                    ["/srv/out/job-9/model.cif", "/srv/out/job-9/summary_confidence.json"],
+                )
 
 
 if __name__ == "__main__":
