@@ -47,6 +47,7 @@ from .autodl import (
     resolve_autodl_token,
     run_autodl_tunnel,
     show_balance_and_status,
+    show_reference_specs,
 )
 from .bridge import BridgeError, exec_bridge
 from .colab import (
@@ -556,6 +557,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad_images = autodl_sub.add_parser("images", help="List private AutoDL images")
     _add_autodl_api_flags(p_ad_images)
     p_ad_images.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_ad_specs = autodl_sub.add_parser("specs", help="Show built-in reference GPU specs and public base images")
+    p_ad_specs.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_ad_create = autodl_sub.add_parser("create", help="Create a new AutoDL Pro instance")
     _add_autodl_api_flags(p_ad_create)
@@ -1622,6 +1626,8 @@ def _cmd_autodl(ns: argparse.Namespace) -> int:
                 print(f"{uid:20s} {st:12s} {gpu:16s} {name}")
             return 0
         return show_balance_and_status(token_env=ns.token_env, api_base=ns.api_base, as_json=ns.as_json)
+    if action == "specs":
+        return show_reference_specs(as_json=ns.as_json)
     if action == "images":
         client = AutoDLClient(resolve_autodl_token(ns.token_env), api_base=ns.api_base)
         images = client.list_private_images()

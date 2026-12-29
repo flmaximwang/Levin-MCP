@@ -163,6 +163,17 @@ class AutoDLHelpersTests(unittest.TestCase):
         mocked.assert_called_once_with("GET", "/api/v1/dev/instance/pro/snapshot", {"instance_uuid": "pro-abc"})
         self.assertEqual(snap["status"], "running")
 
+    def test_cli_autodl_specs_outputs_verified_base_image(self) -> None:
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = cli.main(["autodl", "specs", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        img_ids = {item["image_uuid"] for item in data["base_images"]}
+        spec_ids = {item["gpu_spec_uuid"] for item in data["gpu_specs"]}
+        self.assertIn("base-image-ec1e9vdbd3", img_ids)
+        self.assertIn("pro6000-p", spec_ids)
+
     def test_cli_autodl_create_and_power_ops(self) -> None:
         fake_client = mock.MagicMock()
         fake_client.create_instance.return_value = "pro-new"

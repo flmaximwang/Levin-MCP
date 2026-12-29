@@ -37,6 +37,93 @@ DEFAULT_AUTODL_WORKSPACE_DIR = "/root/autodl-tmp/levin-work"
 DEFAULT_AUTODL_SSH_USER = "root"
 DEFAULT_AUTODL_SSH_PORT = 22
 
+# Verified entries from AutoDL official Pro/deployment OpenAPI docs.
+# AutoDL does not expose a public-image or GPU-spec listing endpoint on api.autodl.com.
+AUTODL_BASE_IMAGES: tuple[dict[str, Any], ...] = (
+    {
+        "image_uuid": "base-image-ec1e9vdbd3",
+        "framework": "PyTorch",
+        "label": "cuda12.8-cudnn-devel-ubuntu22.04-py312-torch2.8.0",
+        "cuda_v_from": 128,
+        "recommended": True,
+    },
+    {
+        "image_uuid": "base-image-l2t43iu6uk",
+        "framework": "PyTorch",
+        "label": "cuda11.8-cudnn8-devel-ubuntu20.04-py38-torch2.0.0",
+        "cuda_v_from": 118,
+        "recommended": False,
+    },
+    {
+        "image_uuid": "base-image-l2843iu23k",
+        "framework": "TensorRT",
+        "label": "cuda11.8-cudnn8-devel-ubuntu20.04-py38-trt8.5.1",
+        "cuda_v_from": 118,
+        "recommended": False,
+    },
+    {
+        "image_uuid": "base-image-mbr2n4urrc",
+        "framework": "Miniconda",
+        "label": "cuda11.6-cudnn8-devel-ubuntu20.04-py38",
+        "cuda_v_from": 116,
+        "recommended": False,
+    },
+    {
+        "image_uuid": "base-image-l374uiucui",
+        "framework": "PyTorch",
+        "label": "cuda11.3-cudnn8-devel-ubuntu20.04-py38-torch1.11.0",
+        "cuda_v_from": 113,
+        "recommended": False,
+    },
+    {
+        "image_uuid": "base-image-u9r24vthlk",
+        "framework": "PyTorch",
+        "label": "cuda11.3-cudnn8-devel-ubuntu20.04-py38-torch1.10.0",
+        "cuda_v_from": 113,
+        "recommended": False,
+    },
+    {
+        "image_uuid": "base-image-12be412037",
+        "framework": "PyTorch",
+        "label": "cuda11.1-cudnn8-devel-ubuntu18.04-py38-torch1.9.0",
+        "cuda_v_from": 111,
+        "recommended": False,
+    },
+)
+
+AUTODL_GPU_SPECS: tuple[dict[str, str], ...] = (
+    {"gpu_spec_uuid": "pro6000-p", "model": "PRO6000-96G", "tier": "性能型 (RTX PRO 6000 96 GB)"},
+    {"gpu_spec_uuid": "v-48g", "model": "4090-48G", "tier": "通用型"},
+    {"gpu_spec_uuid": "v-48g-350w", "model": "3090-48G", "tier": "通用型"},
+)
+
+
+def show_reference_specs(*, as_json: bool = False) -> int:
+    """Print built-in reference tables of verified AutoDL base images and GPU specs."""
+    if as_json:
+        print(
+            json.dumps(
+                {"gpu_specs": list(AUTODL_GPU_SPECS), "base_images": list(AUTODL_BASE_IMAGES)},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    print("GPU specs (gpu_spec_uuid):")
+    print(f"  {'GPU_SPEC_UUID':16s} {'MODEL':14s} {'TIER'}")
+    print("  " + "-" * 58)
+    for spec in AUTODL_GPU_SPECS:
+        print(f"  {spec['gpu_spec_uuid']:16s} {spec['model']:14s} {spec['tier']}")
+    print("\nPublic base images (image_uuid):")
+    print(f"  {'IMAGE_UUID':24s} {'CUDA':5s} {'FRAMEWORK':10s} {'TAG'}")
+    print("  " + "-" * 92)
+    for img in AUTODL_BASE_IMAGES:
+        mark = " *" if img["recommended"] else ""
+        print(f"  {img['image_uuid']:24s} {img['cuda_v_from']:<5d} {img['framework']:10s} {img['label']}{mark}")
+    print("\n* Recommended default base image for Levin-MCP.")
+    print("Note: AutoDL OpenAPI has no public-image or GPU-spec list endpoint; verify newer IDs in AutoDL docs/console.")
+    return 0
+
 
 class AutoDLError(RuntimeError):
     """Raised when an AutoDL OpenAPI or SSH deployment operation fails."""
