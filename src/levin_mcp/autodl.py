@@ -37,6 +37,8 @@ DEFAULT_AUTODL_MODEL_CACHE_ROOT = "/root/autodl-tmp/levin-models"
 DEFAULT_AUTODL_WORKSPACE_DIR = "/root/autodl-tmp/levin-work"
 DEFAULT_AUTODL_SSH_USER = "root"
 DEFAULT_AUTODL_SSH_PORT = 22
+DEFAULT_AUTODL_PYPI_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
+DEFAULT_AUTODL_HF_ENDPOINT = "https://hf-mirror.com"
 
 # Verified entries from AutoDL official Pro/deployment OpenAPI docs.
 # AutoDL does not expose a public-image or GPU-spec listing endpoint on api.autodl.com.
@@ -188,6 +190,9 @@ class AutoDLDeployConfig:
     model_dir: str = ""
     model_archive: str = ""
     model_subdir: str = ""
+    pypi_index: str = DEFAULT_AUTODL_PYPI_INDEX
+    hf_endpoint: str = DEFAULT_AUTODL_HF_ENDPOINT
+    system_site_packages: bool = False
     token_env: str = DEFAULT_AUTODL_TOKEN_ENV
     api_base: str = DEFAULT_AUTODL_API_BASE
 
@@ -686,6 +691,10 @@ def deploy_to_autodl(config: AutoDLDeployConfig) -> int:
         model_cache_root=config.model_cache_root,
         archive_remote_path=remote_archive,
         uv_cache_dir=f"{config.env_root.rstrip('/')}/.uv-cache",
+        pypi_index=config.pypi_index,
+        hf_endpoint=config.hf_endpoint,
+        uv_python_downloads="never",
+        system_site_packages=config.system_site_packages,
     )
     print(f"[2/4] Installing runtime & starting mcp-proxy on {target.host}:{port}...", flush=True)
     install_cmd = build_autodl_ssh_exec_command(target, "bash -s", ssh_key=config.ssh_key)

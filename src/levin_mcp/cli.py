@@ -39,7 +39,9 @@ from .autodl import (
     AutoDLError,
     DEFAULT_AUTODL_API_BASE,
     DEFAULT_AUTODL_ENV_ROOT,
+    DEFAULT_AUTODL_HF_ENDPOINT,
     DEFAULT_AUTODL_MODEL_CACHE_ROOT,
+    DEFAULT_AUTODL_PYPI_INDEX,
     DEFAULT_AUTODL_SSH_USER,
     DEFAULT_AUTODL_TOKEN_ENV,
     DEFAULT_AUTODL_WORKSPACE_DIR,
@@ -620,6 +622,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad_deploy.add_argument("--model-dir", default="", help="Local model directory to stream via tar-over-SSH")
     p_ad_deploy.add_argument("--model-archive", default="", help="Local model archive to stream and extract")
     p_ad_deploy.add_argument("--model-subdir", default="", help="Optional relative subdirectory inside model cache")
+    p_ad_deploy.add_argument("--pypi-index", default=DEFAULT_AUTODL_PYPI_INDEX, help=f"PyPI index URL for uv/pip (default: {DEFAULT_AUTODL_PYPI_INDEX})")
+    p_ad_deploy.add_argument("--hf-endpoint", default=DEFAULT_AUTODL_HF_ENDPOINT, help=f"HuggingFace mirror endpoint (default: {DEFAULT_AUTODL_HF_ENDPOINT})")
+    p_ad_deploy.add_argument("--system-site-packages", action="store_true", help="Create venv with --system-site-packages to reuse base image torch/CUDA wheels")
     p_ad_deploy.add_argument("--skip-models", action="store_true", help="Skip invoking download_models after startup")
 
     p_ad_tun = autodl_sub.add_parser("tunnel", help="Open a native SSH port-forward tunnel (supports multiple -p)")
@@ -1721,6 +1726,9 @@ def _cmd_autodl(ns: argparse.Namespace) -> int:
             model_dir=ns.model_dir,
             model_archive=ns.model_archive,
             model_subdir=ns.model_subdir,
+            pypi_index=ns.pypi_index,
+            hf_endpoint=ns.hf_endpoint,
+            system_site_packages=ns.system_site_packages,
             token_env=ns.token_env,
             api_base=ns.api_base,
         )

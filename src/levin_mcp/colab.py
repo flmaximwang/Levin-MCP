@@ -282,6 +282,10 @@ def build_remote_install_script(
     model_cache_root: str = "$HOME/.levin/plugins/models",
     archive_remote_path: str | None = None,
     uv_cache_dir: str | None = None,
+    pypi_index: str | None = None,
+    hf_endpoint: str | None = None,
+    uv_python_downloads: str | None = None,
+    system_site_packages: bool = False,
 ) -> str:
     """Generate the bash script run over SSH to install the plugin runtime and start mcp-proxy.
 
@@ -303,7 +307,20 @@ def build_remote_install_script(
     entry_q = shlex.quote(entry)
     workspace_q = shlex.quote(config.workspace_dir)
     archive_expr = shlex.quote(archive_remote_path) if archive_remote_path else '"/content/${PLUGIN_ID}-release.tar.gz"'
-    uv_cache_line = f'export UV_CACHE_DIR={shlex.quote(uv_cache_dir)}\nmkdir -p "$UV_CACHE_DIR"\n' if uv_cache_dir else ""
+    extra_env_lines: list[str] = []
+    if uv_cache_dir:
+        extra_env_lines.append(f"export UV_CACHE_DIR={shlex.quote(uv_cache_dir)}")
+        extra_env_lines.append('mkdir -p "$UV_CACHE_DIR"')
+    if pypi_index:
+        extra_env_lines.append(f"export UV_DEFAULT_INDEX={shlex.quote(pypi_index)}")
+        extra_env_lines.append(f"export PIP_INDEX_URL={shlex.quote(pypi_index)}")
+    if uv_python_downloads:
+        extra_env_lines.append(f"export UV_PYTHON_DOWNLOADS={shlex.quote(uv_python_downloads)}")
+    if hf_endpoint:
+        extra_env_lines.append(f"export HF_ENDPOINT={shlex.quote(hf_endpoint)}")
+    extra_env_block = ("\n".join(extra_env_lines) + "\n") if extra_env_lines else ""
+    venv_flags = "--system-site-packages " if system_site_packages else ""
+    env_file_hf_line = f"HF_ENDPOINT={hf_endpoint}\n" if hf_endpoint else ""
 
     return f"""set -euo pipefail
 PLUGIN_ID={plugin_q}
@@ -335,24 +352,7 @@ REL="$PLUGIN_BASE/releases/${{REL_HASH}}"
 tar -xzf "$ARCHIVE" -C "$PLUGIN_BASE/releases/"
 
 export PATH="$HOME/.local/bin:/root/miniconda3/bin:/opt/conda/bin:/usr/local/bin:$PATH"
-if [ -f /etc/network_turbo ]; then
-  echo "Enabling AutoDL academic accelerator (/etc/network_turbo)..."
-  set +u
-  source /etc/network_turbo || true
-  set -u
-  export NO_PROXY="${{NO_PROXY:+${{NO_PROXY}},}}127.0.0.1,localhost,::1"
-  export no_proxy="${{no_proxy:+${{no_proxy}},}}127.0.0.1,localhost,::1"
-fi
-if [ -z "${{UV_DEFAULT_INDEX:-}}" ] && [ -z "${{UV_INDEX_URL:-}}" ] && command -v python3 >/dev/null 2>&1; then
-  PIP_IDX=$(python3 -m pip config get global.index-url 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)
-  case "$PIP_IDX" in
-    http://*|https://*)
-      export UV_DEFAULT_INDEX="$PIP_IDX"
-      echo "Using pip index mirror for uv: $UV_DEFAULT_INDEX"
-      ;;
-  esac
-fi
-{uv_cache_line}if ! command -v uv >/dev/null 2>&1; then
+{extra_env_block}if ! command -v uv >/dev/null 2>&1; then
   echo "uv not found; installing uv..."
   if command -v python3 >/dev/null 2>&1; then
     python3 -m pip install --no-cache-dir -U uv || curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -362,7 +362,12 @@ fi
   export PATH="$HOME/.local/bin:/root/miniconda3/bin:/opt/conda/bin:/usr/local/bin:$PATH"
 fi
 if ! command -v mcp-proxy >/dev/null 2>&1; then
-  uv tool install 'mcp-proxy>=0.15.3'
+  SYS_PY=$(command -v python3 || true)
+  if [ -n "$SYS_PY" ]; then
+    uv tool install --python "$SYS_PY" 'mcp-proxy>=0.15.3'
+  else
+    uv tool install 'mcp-proxy>=0.15.3'
+  fi
 fi
 
 META_JSON=$(python3 - "$REL/.levin-plugin/plugin.json" <<'PYEOF'
@@ -389,7 +394,7 @@ if [ -z "$PLUGIN_VERSION" ]; then
 fi
 
 if [ ! -x "$PY" ]; then
-  uv venv --python "$PY_VER" "$PLUGIN_BASE/venv"
+  uv venv {venv_flags}--python "$PY_VER" "$PLUGIN_BASE/venv"
 fi
 
 REQ_FILE="/tmp/${{PLUGIN_ID}}-reqs.txt"
@@ -411,7 +416,7 @@ LEVIN_PLUGIN_SDK_ABI_VERSION=3
 LEVIN_PLUGIN_MODEL_CACHE_DIR=$MODEL_CACHE
 MCP_ENTRY=$MCP_ENTRY
 MCP_PROXY_PORT=$MCP_PROXY_PORT
-ENVEOF
+{env_file_hf_line}ENVEOF
 
 set -a
 . "$ENV_FILE"

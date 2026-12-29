@@ -94,17 +94,24 @@ class AutoDLHelpersTests(unittest.TestCase):
             model_cache_root=DEFAULT_AUTODL_MODEL_CACHE_ROOT,
             archive_remote_path="/root/autodl-tmp/levin-envs/.staging/protenix-v2-release.tar.gz",
             uv_cache_dir="/root/autodl-tmp/levin-envs/.uv-cache",
+            pypi_index="https://pypi.tuna.tsinghua.edu.cn/simple",
+            hf_endpoint="https://hf-mirror.com",
+            uv_python_downloads="never",
+            system_site_packages=True,
         )
         self.assertIn('PLUGIN_BASE="/root/autodl-tmp/levin-envs/', script)
         self.assertIn('MODEL_CACHE="/root/autodl-tmp/levin-models/', script)
         self.assertIn("/root/autodl-tmp/levin-envs/.staging/protenix-v2-release.tar.gz", script)
         self.assertIn("export UV_CACHE_DIR=/root/autodl-tmp/levin-envs/.uv-cache", script)
+        self.assertIn("export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple", script)
+        self.assertIn("export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple", script)
+        self.assertIn("export UV_PYTHON_DOWNLOADS=never", script)
+        self.assertIn("export HF_ENDPOINT=https://hf-mirror.com", script)
+        self.assertIn("uv venv --system-site-packages --python", script)
         self.assertIn("if ! command -v uv >/dev/null 2>&1; then", script)
         self.assertIn("python3 -m pip install --no-cache-dir -U uv", script)
-        self.assertIn("source /etc/network_turbo || true", script)
-        self.assertIn("127.0.0.1,localhost,::1", script)
-        self.assertIn("UV_DEFAULT_INDEX", script)
         self.assertIn("curl --noproxy '*'", script)
+        self.assertNotIn("network_turbo", script)
 
     def test_cli_normalize_keeps_autodl_subcommand(self) -> None:
         self.assertEqual(cli.normalize_argv(["autodl", "status"]), ["autodl", "status"])
