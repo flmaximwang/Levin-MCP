@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "levin-mcp"
+version = "0.1.0"
+description = "CLI client, stdio bridge, and systemd deployment kit for remote Levin Harness MCP plugin servers"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+keywords = ["mcp", "levin", "bioinformatics", "protein-design", "mcp-proxy", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "mcp-proxy>=0.15.3",
+]
+
+[project.scripts]
+levin-mcp = "levin_mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/levin_mcp"]

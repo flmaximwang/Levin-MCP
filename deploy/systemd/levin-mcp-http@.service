@@ -1,0 +1,35 @@
+[Unit]
+Description=Levin MCP Streamable HTTP bridge (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/levin-mcp-http/%i.env
+# IMPORTANT:
+# 1. --pass-environment is REQUIRED for mcp-proxy >= 0.15.3 so stdio child
+#    processes receive LEVIN_PLUGIN_* variables from EnvironmentFile.
+#    Without it, 11 plugins silently fall back to /tmp/levin-plugin-runtime/<plugin>
+#    (runtime_ready=false) and opendde-preview fails with KeyError.
+#    mcp-proxy automatically strips MCP_PROXY_AUTH_TOKEN from child processes.
+# 2. Replace/append --allowed-host entries with your server's LAN IP or hostname
+#    (e.g. --allowed-host 192.0.2.1:* --allowed-host my-gpu-server:*).
+#    Requests with an unlisted Host header are rejected with HTTP 421.
+ExecStart=%h/.local/bin/mcp-proxy \
+  --transport streamablehttp \
+  --host 0.0.0.0 \
+  --port ${MCP_PROXY_PORT} \
+  --cwd ${LEVIN_PLUGIN_ROOT} \
+  --pass-environment \
+  --allowed-host 127.0.0.1:* \
+  --allowed-host localhost:* \
+  -- ${LEVIN_PLUGIN_PYTHON} ${LEVIN_PLUGIN_ROOT}/${MCP_ENTRY}
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+KillMode=mixed
+# Prevent local Levin plugin subprocesses from inheriting shell/system proxy vars
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
+
+[Install]
+WantedBy=default.target

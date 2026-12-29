@@ -1,0 +1,227 @@
+# 客户端使用指南（`levin-mcp`）
+
+`levin-mcp` 是一个轻量级 Python `uv tool` 命令行工具，用于在本地：
+1. 将远程 Levin Streamable HTTP MCP 端点桥接为标准 **stdio MCP server**（供 Claude Code、Codex、Cursor、Orca 等客户端直接挂载）。
+2. 一键巡检远程插件健康状态、列出工具或直接从终端调用任意 MCP 工具。
+
+## 1. 安装
+
+需要 Python `>= 3.11` 与 `uv`（安装后会自动带上唯一运行时依赖 `mcp-proxy>=0.15.3`）：
+
+```bash
+# 从本地克隆的仓库以可编辑模式安装（推荐开发/本机使用）
+uv tool install --force --editable /path/to/Levin-MCP
+
+# 或普通安装
+uv tool install /path/to/Levin-MCP
+
+# 验证可执行文件路径（通常为 ~/.local/bin/levin-mcp）
+which levin-mcp
+levin-mcp --version
+```
+
+---
+
+## 2. 配置与优先级
+
+`levin-mcp` 按以下优先级解析连接参数（前者覆盖后者）：
+
+```text
+CLI 参数 > 环境变量 (LEVIN_MCP_*) > ~/.config/levin-mcp/config.toml > 内置默认值
+```
+
+内置默认主机为 `127.0.0.1`，端口为插件内置表 `8201–8212`，路径为 `/mcp`。
+
+### 环境变量
+
+| 变量 | 说明 |
+| :--- | :--- |
+| `LEVIN_MCP_HOST` | 远程服务器 IP 或主机名（如局域网示例 `192.0.2.1`） |
+| `LEVIN_MCP_SCHEME` | 协议方案：`http`（默认）或 `https` |
+| `LEVIN_MCP_PATH` | 端点路径（默认 `/mcp`） |
+| `LEVIN_MCP_TOKEN` | Bearer 鉴权令牌（明文） |
+| `LEVIN_MCP_TOKEN_ENV` | 存放 Bearer 令牌的**另一个环境变量名**（如 `MCP_PROXY_AUTH_TOKEN`） |
+| `LEVIN_MCP_TIMEOUT` | HTTP 请求超时秒数（默认 `30`） |
+| `LEVIN_MCP_NO_VERIFY_SSL` | 设为 `1`/`true` 时跳过 TLS 证书校验（仅限内网自签名证书） |
+| `LEVIN_MCP_TRUST_ENV` | 设为 `1`/`true` 时保留终端 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`（默认全部剥离直连，防止代理劫持局域网请求、触发 `httpx` 的 SOCKS 报错，或因 `NO_PROXY` 含 `::1,[::1]` 触发 `httpx.InvalidURL: Invalid port: ':1]'`） |
+| `LEVIN_MCP_CONFIG` | 自定义 `config.toml` 路径 |
+
+### 配置文件 `~/.config/levin-mcp/config.toml`
+
+初始化默认配置（不会覆盖已有文件，需覆盖请加 `--force`）：
+
+```bash
+levin-mcp config init --host <host>
+levin-mcp config path
+levin-mcp config show
+```
+
+示例 `config.toml`（支持按插件覆盖端口、主机或自定义新插件）：
+
+```toml
+host = "<host>"
+scheme = "http"
+path = "/mcp"
+timeout = 30
+no_verify_ssl = false
+# token_env = "MCP_PROXY_AUTH_TOKEN"
+
+# 可选：单插件覆盖
+# [plugins.alphafold3]
+# timeout = 120
+# token_env = "AF3_AUTH_TOKEN"
+
+# 可选：自定义额外插件
+# [plugins.propka3]
+# port = 8213
+# entry = "mcp/runner/server.py"
+# description = "pKa prediction (PROPKA 3)"
+```
+
+> `levin-mcp config show` 会自动将配置文件中的明文字面量 `token = "..."` 脱敏显示为 `"<redacted>"`。
+
+---
+
+## 3. CLI 命令参考
+
+### 3.1 `run` 与简写：启动 stdio 桥接
+
+```bash
+# 标准写法
+levin-mcp run proteinmpnn --host <host>
+
+# 简写（等价于 levin-mcp run proteinmpnn ...）
+levin-mcp proteinmpnn --host <host>
+
+# 覆盖端口 / 完整 URL / 开启鉴权 / 跳过自签名 TLS 校验
+levin-mcp run alphafold3 --url https://<host>:8210/mcp --token-env AF3_TOKEN --no-verify-ssl
+```
+
+内部通过 `os.execvp` 直接替换为 `mcp-proxy --transport streamablehttp ... <url>`，无额外包装进程，信号与 stdio 流干净透传。
+
+### 3.2 `list`：列出插件与目标 URL
+
+```bash
+levin-mcp list --host <host>
+levin-mcp list --host <host> --json
+```
+
+### 3.3 `check`：端到端健康与运行时巡检
+
+依次执行 `initialize` → `tools/list` → `health` → `preflight`（若插件暴露 `model_readiness` 也会一并检查），验证 `ok: true`、`runtime_ready: true` 以及（存在时的）`ready: true` / `model_ready: true`。任意插件失败时返回非零退出码。
+
+```bash
+# 巡检全部 12 个插件
+levin-mcp check --host <host>
+
+# 仅巡检指定插件，设置更长超时并输出 JSON
+levin-mcp check proteinmpnn alphafold3 --host <host> --timeout 60 --json
+```
+
+### 3.4 `tools`：列出插件工具
+
+```bash
+levin-mcp tools proteinmpnn --host <host>
+levin-mcp tools proteinmpnn --host <host> --json
+```
+
+### 3.5 `call`：直接调用单个工具
+
+```bash
+# 无参调用
+levin-mcp call proteinmpnn preflight --host <host>
+
+# 传入 JSON 参数字符串
+levin-mcp call alphafold3 preflight --host <host> --args '{}'
+
+# 从文件读取复杂参数，并打印原始 MCP envelope
+levin-mcp call proteinmpnn design_sequences --host <host> --args-file params.json --timeout 180 --raw
+```
+
+### 3.6 `snippet`：生成客户端配置片段
+
+```bash
+# JSON 格式（适用于 Claude Code / Cursor / Orca 等）
+levin-mcp snippet --host <host> --format json proteinmpnn ligandmpnn alphafold3
+
+# TOML 格式（适用于 Codex CLI）
+levin-mcp snippet --host <host> --format toml proteinmpnn alphafold3
+
+# 若已配置 ~/.config/levin-mcp/config.toml，可省略 --host 生成更简洁的片段
+levin-mcp snippet --format json proteinmpnn
+```
+
+---
+
+## 4. 接入常见 MCP 客户端
+
+如果已在本地执行 `levin-mcp config init --host <host>`，客户端配置中甚至无需重复填写 `--host`（如需固定主机，也可在 `args` 中显式传入 `--host <host>`）。
+
+### Claude Code
+
+使用 CLI 添加（或粘贴 `levin-mcp snippet --format json` 到 `.mcp.json` / `~/.claude.json`）：
+
+```bash
+claude mcp add levin-proteinmpnn -- levin-mcp run proteinmpnn --host <host>
+claude mcp add levin-alphafold3 -- levin-mcp run alphafold3 --host <host>
+```
+
+或在项目 `.mcp.json` 中声明：
+
+```json
+{
+  "mcpServers": {
+    "levin-proteinmpnn": {
+      "command": "levin-mcp",
+      "args": ["run", "proteinmpnn", "--host", "<host>"]
+    },
+    "levin-alphafold3": {
+      "command": "levin-mcp",
+      "args": ["run", "alphafold3", "--host", "<host>"]
+    }
+  }
+}
+```
+
+### Codex CLI (`~/.codex/config.toml`)
+
+通过 `levin-mcp snippet --host <host> --format toml` 生成并追加到 `~/.codex/config.toml`：
+
+```toml
+[mcp_servers."levin-proteinmpnn"]
+command = "levin-mcp"
+args = ["run", "proteinmpnn", "--host", "<host>"]
+
+[mcp_servers."levin-alphafold3"]
+command = "levin-mcp"
+args = ["run", "alphafold3", "--host", "<host>"]
+```
+
+### Cursor (`.cursor/mcp.json` 或 `~/.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "levin-proteinmpnn": {
+      "command": "levin-mcp",
+      "args": ["run", "proteinmpnn", "--host", "<host>"]
+    }
+  }
+}
+```
+
+### Orca
+
+在 Orca 的 MCP 服务器配置中新增 stdio 类型服务器：
+- **Command**: `levin-mcp`（若 GUI 未继承 `~/.local/bin` 到 `PATH`，可使用绝对路径 `~/.local/bin/levin-mcp`）
+- **Args**: `["run", "proteinmpnn", "--host", "<host>"]`（或简写 `["proteinmpnn", "--host", "<host>"]`）
+- 如服务端开启了鉴权，在环境变量中注入对应令牌变量并在 Args 中增加 `"--token-env", "MCP_PROXY_AUTH_TOKEN"`。
+
+---
+
+## 5. 常见排查
+
+- **`HTTP 421 Misdirected Request`**：服务端 `mcp-proxy` 拒绝了请求中的 `Host` 头。请在服务端 systemd 单元的 `ExecStart` 中追加 `--allowed-host <host>:*` 并重启服务。
+- **`HTTP 401/403`**：服务端配置了 `MCP_PROXY_AUTH_TOKEN`，请在客户端通过 `--token-env <VAR>` 或 `LEVIN_MCP_TOKEN` 提供一致的令牌。
+- **插件 `preflight` 返回 `runtime_ready: false`**：通常是服务端 `levin-mcp-http@.service` 缺少 `--pass-environment`，参见 [docs/server-deployment.md](server-deployment.md)。
+- **在 GUI 客户端中找不到 `levin-mcp`**：macOS/Linux 桌面应用可能未加载 `~/.local/bin`，可使用 `levin-mcp snippet --command "$(which levin-mcp)"` 生成绝对路径配置。

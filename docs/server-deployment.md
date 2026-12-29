@@ -1,0 +1,207 @@
+# 服务端部署指南（`mcp-proxy` + `systemd --user`）
+
+本文档说明如何在已安装 Levin Harness 插件运行时的 Linux GPU 服务器上，通过 `mcp-proxy` 将各个 stdio MCP 插件稳定暴露为 Streamable HTTP（`/mcp`）服务。
+
+## 1. 前置条件
+
+1. 已在目标服务器上部署 Levin 插件运行时（位于 `~/.levin/plugins/envs/<plugin>/<cacheKey>/<runtimeSpecHash>/`，且 `.levin-runtime.json` 中 `status` 为 `"ready"`）。
+2. 安装 `uv` 与 `mcp-proxy >= 0.15.3`：
+   ```bash
+   uv tool install 'mcp-proxy>=0.15.3'
+   mcp-proxy --version
+   ```
+3. 如需在退出 SSH 后保持用户级 systemd 服务常驻，启用 linger：
+   ```bash
+   loginctl enable-linger "$USER"
+   ```
+
+---
+
+## 2. 生成每插件环境变量文件
+
+每个插件实例对应 `~/.config/levin-mcp-http/<plugin>.env`，模板见 [deploy/env.example](../deploy/env.example)。
+
+### 必需环境变量
+
+| 变量 | 说明 |
+| :--- | :--- |
+| `LEVIN_PLUGIN_ROOT` | 插件 release 根目录（`.../releases/<bundleSourceHash>`） |
+| `LEVIN_PLUGIN_RUNTIME_DATA_DIR` | 插件运行时数据目录（`.../runtime-data`） |
+| `LEVIN_PLUGIN_PYTHON` | 插件独立虚拟环境 Python（`.../venv/bin/python`） |
+| `LEVIN_PLUGIN_ID` | 插件 ID（如 `proteinmpnn`） |
+| `LEVIN_PLUGIN_VERSION` | 插件版本号（如 `0.2.24`） |
+| `LEVIN_PLUGIN_CONTRACT_VERSION` | 固定为 `3` |
+| `LEVIN_PLUGIN_SDK_ABI_VERSION` | 固定为 `3` |
+| `LEVIN_PLUGIN_MODEL_CACHE_DIR` | 模型缓存目录（`~/.levin/plugins/models/<plugin>/.cache`） |
+| `MCP_ENTRY` | 相对 `LEVIN_PLUGIN_ROOT` 的入口脚本路径 |
+| `MCP_PROXY_PORT` | 该插件监听的 TCP 端口（建议 `8201–8212`） |
+
+> [!WARNING]
+> **切勿**在真实部署中设置 `LEVIN_PLUGIN_CONTRACT_TEST=1`——该标志会让 `model_readiness` 直接返回测试 fixture 而不是检查真实权重。
+
+### 入口路径例外（`MCP_ENTRY`）
+
+绝大多数插件入口都是 `mcp/runner/server.py`，但以下两个插件例外：
+
+- `pyrosetta` → `mcp/pyrosetta/server.py`
+- `molprobity` → `mcp/molprobity/server.py`
+- 其余 10 个插件 → `mcp/runner/server.py`
+
+### 使用自动扫描脚本生成 `.env`
+
+推荐使用 [deploy/generate-env.py](../deploy/generate-env.py) 自动扫描 `~/.levin/plugins/envs`（默认只读 dry-run，不会改动现有文件）：
+
+```bash
+# 预览所有 ready 插件及即将生成的 env 文件
+python3 deploy/generate-env.py
+
+# 查看完整文件内容
+python3 deploy/generate-env.py --show-content
+
+# 正式写入（默认跳过已存在文件，加 --force 才覆盖，覆盖时保留已有 MCP_PROXY_AUTH_TOKEN）
+python3 deploy/generate-env.py --write
+```
+
+---
+
+## 3. 配置 `systemd --user` 模板单元
+
+仓库提供的模板位于 [deploy/systemd/levin-mcp-http@.service](../deploy/systemd/levin-mcp-http@.service)：
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/levin-mcp-http@.service ~/.config/systemd/user/
+```
+
+编辑 `~/.config/systemd/user/levin-mcp-http@.service`，在 `ExecStart` 中根据你的网络环境补充 `--allowed-host`（例如局域网示例 IP `192.0.2.1` 或服务器主机名）：
+
+```ini
+ExecStart=%h/.local/bin/mcp-proxy \
+  --transport streamablehttp \
+  --host 0.0.0.0 \
+  --port ${MCP_PROXY_PORT} \
+  --cwd ${LEVIN_PLUGIN_ROOT} \
+  --pass-environment \
+  --allowed-host 127.0.0.1:* \
+  --allowed-host localhost:* \
+  --allowed-host <server-ip>:* \
+  --allowed-host <server-hostname>:* \
+  -- ${LEVIN_PLUGIN_PYTHON} ${LEVIN_PLUGIN_ROOT}/${MCP_ENTRY}
+```
+
+### 关键配置解析
+
+#### 1) `--pass-environment` 深坑（必看）
+
+在 `mcp-proxy 0.15.3`（`mcp_proxy/__main__.py`）中，拉起 stdio 子进程时的默认行为是：
+
+```python
+base_env: dict[str, str] = {}
+if args_parsed.pass_environment:
+    base_env.update(os.environ)
+    base_env.pop("MCP_PROXY_AUTH_TOKEN", None)
+```
+
+- 如果 **未传 `--pass-environment`**（且未逐个 `-e KEY VALUE` 指定），MCP SDK 的 stdio 子进程只会保留 5 个极简白名单变量：`HOME`、`LOGNAME`、`PATH`、`SHELL`、`USER`。
+- 这会导致 systemd `EnvironmentFile=` 注入的全部 `LEVIN_PLUGIN_*` 变量被静默丢弃：
+  - 11 个 Levin 插件静默回退到 `/tmp/levin-plugin-runtime/<plugin>`，使 `preflight` 返回 `runtime_ready: false`。
+  - `opendde-preview` 直接抛出 `KeyError: 'LEVIN_PLUGIN_RUNTIME_DATA_DIR'`。
+  - **更隐蔽的是**：只调用 `initialize`、`tools/list` 或 `health` 可能全部返回 `ok: true`，完全看不出环境变量丢失！必须通过 `preflight` 验证 `runtime_ready: true`。
+
+#### 2) 屏蔽代理环境变量（`UnsetEnvironment`）
+
+开启 `--pass-environment` 后，如果宿主机或 systemd 用户环境中存在代理变量，可能会被子进程继承并干扰本地模型加载或内部回环通信。模板中已通过以下指令显式清除：
+
+```ini
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
+```
+
+#### 3) Host 头防护（`--allowed-host`）
+
+`--allowed-host <host>:*` 用于防范 DNS rebinding 攻击。若客户端请求携带的 `Host` 头不在白名单中，`mcp-proxy` 会直接返回 **`HTTP 421 Misdirected Request`**。每新增一个客户端访问域名或局域网 IP，都需同步追加对应的 `--allowed-host <host>:*` 并重载重启服务。
+
+#### 4) 可选 Bearer 鉴权（`MCP_PROXY_AUTH_TOKEN`）
+
+默认部署在受控内网时可不启用鉴权；若需开启 RFC 6750 Bearer Token 校验，推荐将令牌写入对应 `.env` 文件（避免暴露在进程 CLI 参数中）：
+
+```dotenv
+MCP_PROXY_AUTH_TOKEN=<replace-with-strong-random-token>
+```
+
+设置后重启对应服务：
+
+```bash
+systemctl --user restart levin-mcp-http@proteinmpnn.service
+```
+
+如上述源码所示，**即使启用了 `--pass-environment`，`mcp-proxy` 也会自动将 `MCP_PROXY_AUTH_TOKEN` 从子进程环境中剔除**，不会泄露给插件代码。
+
+---
+
+## 4. 启动与管理服务
+
+```bash
+# 重新加载 unit 文件
+systemctl --user daemon-reload
+
+# 启用并启动全部 12 个插件
+for p in proteinmpnn ligandmpnn protenix-v2 pyrosetta gromacs opendde-preview \
+         proteinhunter thermompnn molprobity alphafold3 pallatom-ligand bioemu2; do
+  systemctl --user enable --now "levin-mcp-http@${p}.service"
+done
+
+# 查看状态与日志
+systemctl --user list-units 'levin-mcp-http@*.service'
+journalctl --user -u levin-mcp-http@proteinmpnn.service -n 50 --no-pager
+
+# 修改 .env 或升级插件版本后重启
+systemctl --user restart 'levin-mcp-http@*.service'
+```
+
+每个实例暴露以下端点（监听于 `0.0.0.0:<MCP_PROXY_PORT>`）：
+- `http://<host>:<port>/mcp` — Streamable HTTP（推荐，`levin-mcp` 默认使用）
+- `http://<host>:<port>/sse` — 旧版 SSE 端点
+- `http://<host>:<port>/status` — `mcp-proxy` 状态页
+
+---
+
+## 5. 上线与升级验证清单
+
+每次新增插件、修改 `.env` 或修改 systemd unit 后，务必完成以下 3 步检查：
+
+1. **检查 stdio 子进程真实环境变量**：
+   ```bash
+   pid=$(systemctl --user show -p MainPID --value levin-mcp-http@proteinmpnn.service)
+   child=$(pgrep -P "$pid" | head -n1)
+   tr '\0' '\n' < "/proc/${child}/environ" | grep -E '^(LEVIN_PLUGIN_|MCP_PROXY_AUTH_TOKEN|HTTP_PROXY|HTTPS_PROXY)' | sort
+   ```
+   确认：`LEVIN_PLUGIN_*` 全部存在，且**不应出现** `MCP_PROXY_AUTH_TOKEN` 或 `HTTP_PROXY`/`HTTPS_PROXY`。
+
+2. **通过 HTTP 端运行完整巡检（含 `preflight`）**：
+   ```bash
+   levin-mcp check --host <host>
+   ```
+   确认全部 12 个插件均返回 `PASS`，且 `runtime_ready: true`（含模型校验的插件 `model_ready: true`，`proteinmpnn` 的 `model_readiness` 为 `ready: true`）。
+
+3. **确认未生成回退临时目录**：
+   ```bash
+   ls -la /tmp/levin-plugin-runtime 2>/dev/null || echo "OK: no fallback runtime dir"
+   ```
+   如果出现了 `/tmp/levin-plugin-runtime/<plugin>`，说明该实例未正确收到 `LEVIN_PLUGIN_RUNTIME_DATA_DIR`，请检查 `--pass-environment` 与 `.env` 文件并清理该临时目录后重启。
+
+---
+
+## 6. 已知运行限制与注意事项
+
+1. **绕过 Levin Remote Worker，无 GPU 作业排队**：
+   HTTP 桥接直接拉起各插件的 stdio MCP 进程，不经过 Levin Remote Worker 的调度与隔离。并发调用多个 GPU 插件会共享同一张 GPU（默认 GPU 0），大显存任务（如 AlphaFold 3、Protenix v2、OpenDDE、BioEmu2）请避免同时并发执行以防 OOM。
+2. **`workspace_dir` 必须是服务端本机路径**：
+   工具参数中的输入/输出路径（如 `workspace_dir`、PDB/mmCIF 路径）均在**服务端**进程中解析，必须指向服务端本机文件系统可访问的路径，而非客户端本地路径。
+3. **`alphafold3` 无内置本地 MSA 数据库**：
+   调用 `alphafold3` 折叠任务时，需显式传入单序列策略：
+   ```json
+   "msa_policy": { "mode": "single_sequence", "confirmed": true }
+   ```
+   或提供外部预计算好的 MSA 文件。
+4. **`molprobity` 含 DNA 结构的上游问题**：
+   `cctbx-base 2025.11` 的 `clashscore2.decode_atom_string` 在处理含 DNA 的结构（如 `1BC8` 原始复合物）时会触发 15 字符原子串 `IndexError`；对纯蛋白链分析正常。
