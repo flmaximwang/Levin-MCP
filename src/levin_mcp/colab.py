@@ -343,6 +343,7 @@ PID_FILE="$HOME/.config/levin-mcp-http/${{PLUGIN_ID}}.pid"
 
 mkdir -p "$PLUGIN_BASE/releases" "$RUNTIME_DATA" "$MODEL_CACHE" "$WORKSPACE_DIR" "$HOME/.config/levin-mcp-http"
 
+echo "[install 1/5] Extracting release archive..."
 if [ -n "$EXPLICIT_REL_HASH" ]; then
   REL_HASH="$EXPLICIT_REL_HASH"
 else
@@ -351,6 +352,7 @@ fi
 REL="$PLUGIN_BASE/releases/${{REL_HASH}}"
 tar -xzf "$ARCHIVE" -C "$PLUGIN_BASE/releases/"
 
+echo "[install 2/5] Ensuring uv and mcp-proxy..."
 export PATH="$HOME/.local/bin:/root/miniconda3/bin:/opt/conda/bin:/usr/local/bin:$PATH"
 {extra_env_block}if ! command -v uv >/dev/null 2>&1; then
   echo "uv not found; installing uv..."
@@ -393,6 +395,7 @@ if [ -z "$PLUGIN_VERSION" ]; then
   PLUGIN_VERSION=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$META_JSON")
 fi
 
+echo "[install 3/5] Creating virtualenv (python $PY_VER) and installing dependencies..."
 if [ ! -x "$PY" ]; then
   uv venv {venv_flags}--python "$PY_VER" "$PLUGIN_BASE/venv"
 fi
@@ -400,7 +403,17 @@ fi
 REQ_FILE="/tmp/${{PLUGIN_ID}}-reqs.txt"
 python3 -c 'import json,sys; pkgs=json.loads(sys.argv[1])["packages"]; print("\\n".join(pkgs))' "$META_JSON" > "$REQ_FILE"
 if [ -s "$REQ_FILE" ]; then
-  uv pip install --python "$PY" -r "$REQ_FILE"
+  UV_START=$SECONDS
+  uv pip install --python "$PY" -r "$REQ_FILE" &
+  UV_PID=$!
+  while kill -0 "$UV_PID" 2>/dev/null; do
+    sleep 15
+    if kill -0 "$UV_PID" 2>/dev/null; then
+      UV_SZ=$(du -sh "$PLUGIN_BASE/venv" "${{UV_CACHE_DIR:-$HOME/.cache/uv}}" 2>/dev/null | tr '\\n' ' ' || true)
+      echo "[uv progress] elapsed=$((SECONDS - UV_START))s $UV_SZ"
+    fi
+  done
+  wait "$UV_PID"
 else
   echo "No pip packages declared for ${{PLUGIN_ID}}; skipping uv pip install."
 fi
@@ -422,6 +435,7 @@ set -a
 . "$ENV_FILE"
 set +a
 
+echo "[install 4/5] Running plugin setup_runtime steps..."
 PYTHONUNBUFFERED=1 python3 - "$META_JSON" "$PY" "$REL" <<'PYEOF'
 import json, subprocess, sys
 meta = json.loads(sys.argv[1])
@@ -440,6 +454,7 @@ for idx, step in enumerate(meta.get("steps") or []):
         sys.exit(res.returncode)
 PYEOF
 
+echo "[install 5/5] Starting mcp-proxy on 127.0.0.1:$MCP_PROXY_PORT..."
 if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
   kill "$(cat "$PID_FILE")" 2>/dev/null || true
   sleep 1
@@ -667,7 +682,65 @@ def _wait_for_proxy(port: int, timeout_s: float = 30.0) -> None:
     raise ColabError(f"Timed out waiting for mcp-proxy status endpoint at {url}")
 
 
-def _download_models_via_mcp(port: int, workspace_dir: str, *, poll_interval_s: float = 10.0) -> dict[str, Any] | None:
+def _format_bytes(num_bytes: float) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            return f"{value:.0f} B" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{value:.2f} TiB"
+
+
+def format_download_progress(attempt: int, payload: dict[str, Any]) -> str:
+    """Format a concise live progress line from a ``download_models_status`` payload."""
+    status = str(payload.get("status") or "unknown")
+    parts = [f"[{attempt}] download_models status={status}"]
+    progress = payload.get("progress") if isinstance(payload.get("progress"), dict) else {}
+
+    pct = payload.get("progress_percent")
+    if pct is None:
+        pct = progress.get("progress_percent")
+    if isinstance(pct, (int, float)):
+        parts.append(f"{float(pct):.1f}%")
+
+    downloaded = payload.get("downloaded_bytes")
+    if downloaded is None:
+        downloaded = progress.get("downloaded_bytes")
+    total = payload.get("total_bytes")
+    if total is None:
+        total = progress.get("total_bytes")
+    if isinstance(downloaded, (int, float)) and downloaded > 0:
+        if isinstance(total, (int, float)) and total > 0:
+            parts.append(f"({_format_bytes(downloaded)}/{_format_bytes(total)})")
+        else:
+            parts.append(f"({_format_bytes(downloaded)})")
+
+    bps = payload.get("bytes_per_second")
+    if bps is None:
+        bps = progress.get("bytes_per_second")
+    if isinstance(bps, (int, float)) and bps > 0:
+        parts.append(f"{_format_bytes(bps)}/s")
+
+    eta = payload.get("eta_seconds")
+    if eta is None:
+        eta = progress.get("eta_seconds")
+    if isinstance(eta, (int, float)) and eta >= 0:
+        parts.append(f"ETA {int(eta)}s")
+
+    current_file = payload.get("current_file") or progress.get("current_file")
+    if isinstance(current_file, str) and current_file and current_file != "pending":
+        parts.append(f"file={current_file}")
+
+    return " ".join(parts)
+
+
+def _download_models_via_mcp(
+    port: int,
+    workspace_dir: str,
+    *,
+    poll_interval_s: float = 5.0,
+    max_attempts: int = 360,
+) -> dict[str, Any] | None:
     url = f"http://127.0.0.1:{port}/mcp"
     client = MCPHttpClient(url, timeout=120.0)
     client.initialize()
@@ -690,7 +763,7 @@ def _download_models_via_mcp(port: int, workspace_dir: str, *, poll_interval_s: 
         raise ColabError(f"download_models did not return a job_id: {json.dumps(launch)}")
     print(f"download_models job_id={job_id}", flush=True)
 
-    for attempt in range(1, 91):
+    for attempt in range(1, max_attempts + 1):
         time.sleep(poll_interval_s)
         status_raw = client.call_tool(
             "download_models_status",
@@ -702,7 +775,7 @@ def _download_models_via_mcp(port: int, workspace_dir: str, *, poll_interval_s: 
         if not isinstance(payload, dict):
             raise ColabError(f"Unexpected download_models_status payload: {payload!r}")
         status = payload.get("status")
-        print(f"[{attempt}] download_models status={status}", flush=True)
+        print(format_download_progress(attempt, payload), flush=True)
         if status in {"completed", "succeeded"}:
             return payload
         if status == "failed":

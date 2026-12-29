@@ -137,6 +137,28 @@ class ColabHelpersTests(unittest.TestCase):
         self.assertIn("next(iter(runtimes.items()))", script)
         self.assertIn("--allowed-host 127.0.0.1:*", script)
 
+    def test_format_download_progress_includes_bytes_speed_eta_and_file(self) -> None:
+        from levin_mcp.colab import format_download_progress
+
+        line = format_download_progress(
+            3,
+            {
+                "status": "running",
+                "progress_percent": 45.25,
+                "downloaded_bytes": 1024 * 1024 * 512,
+                "total_bytes": 1024 * 1024 * 1024,
+                "bytes_per_second": 1024 * 1024 * 16,
+                "eta_seconds": 32.4,
+                "current_file": "checkpoint/protenix-v2.pt",
+            },
+        )
+        self.assertIn("[3] download_models status=running", line)
+        self.assertIn("45.2%", line)
+        self.assertIn("512.00 MiB/1.00 GiB", line)
+        self.assertIn("16.00 MiB/s", line)
+        self.assertIn("ETA 32s", line)
+        self.assertIn("file=checkpoint/protenix-v2.pt", line)
+
     def test_download_models_via_mcp_unpacks_tuple_payload(self) -> None:
         from levin_mcp import colab
 
