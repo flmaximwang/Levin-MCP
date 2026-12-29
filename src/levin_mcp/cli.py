@@ -34,6 +34,23 @@ from .artifacts import (
     status_via_ssh,
 )
 from .bridge import BridgeError, exec_bridge
+from .colab import (
+    ColabDeployConfig,
+    ColabError,
+    DEFAULT_COLAB_CACHE_KEY,
+    DEFAULT_COLAB_GPU,
+    DEFAULT_COLAB_PLUGIN,
+    DEFAULT_COLAB_PLUGIN_VERSION,
+    DEFAULT_COLAB_RELEASE_HASH,
+    DEFAULT_COLAB_RUNTIME_SPEC_HASH,
+    DEFAULT_COLAB_SESSION,
+    DEFAULT_COLAB_SSH_KEY,
+    DEFAULT_COLAB_WORKSPACE_DIR,
+    deploy_to_colab,
+    run_tunnel,
+    show_status,
+    stop_session,
+)
 from .config import (
     ArtifactCLIOverrides,
     CLIOverrides,
@@ -54,7 +71,7 @@ from .config import (
 from .plugins import PLUGIN_BY_NAME, UnknownPluginError
 from .rpc import MCPError, MCPHttpClient, extract_tool_payload
 
-SUBCOMMANDS = {"serve", "list", "check", "tools", "call", "pull", "push", "status", "serve-artifacts", "snippet", "config"}
+SUBCOMMANDS = {"serve", "list", "check", "tools", "call", "pull", "push", "status", "serve-artifacts", "snippet", "config", "colab"}
 DEFAULT_STATUS_TOOL = "predict_structure_status"
 DEFAULT_JOB_ID_KEY = "job_id"
 
@@ -449,6 +466,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_init.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Default timeout in seconds")
     p_cfg_init.add_argument("--force", action="store_true", help="Overwrite an existing config file")
     p_cfg_init.add_argument("--config", dest="config_path", help="Path to config.toml")
+
+    # colab
+    p_colab = subparsers.add_parser(
+        "colab",
+        help="Deploy and tunnel Levin MCP plugins on Google Colab via google-colab-cli",
+    )
+    colab_sub = p_colab.add_subparsers(dest="colab_action", metavar="<action>")
+
+    p_colab_deploy = colab_sub.add_parser(
+        "deploy",
+        help="Provision a Colab session, install plugin runtime, start mcp-proxy, and download models",
+    )
+    p_colab_deploy.add_argument("plugin", nargs="?", default=DEFAULT_COLAB_PLUGIN, help=f"Plugin ID (default: {DEFAULT_COLAB_PLUGIN})")
+    p_colab_deploy.add_argument("-s", "--session", default=DEFAULT_COLAB_SESSION, help=f"Colab session name (default: {DEFAULT_COLAB_SESSION})")
+    p_colab_deploy.add_argument("-g", "--gpu", default=DEFAULT_COLAB_GPU, help=f"GPU variant: G4, A100, L4, T4 (default: {DEFAULT_COLAB_GPU})")
+    p_colab_deploy.add_argument("-p", "--port", type=int, help="Override mcp-proxy TCP port")
+    p_colab_deploy.add_argument("-i", "--identity", dest="ssh_key", default=DEFAULT_COLAB_SSH_KEY, help=f"SSH private key path (default: {DEFAULT_COLAB_SSH_KEY})")
+    p_colab_deploy.add_argument("--release-archive", required=True, help="Path to plugin release tarball (.tar.gz)")
+    p_colab_deploy.add_argument("--cache-key", default=DEFAULT_COLAB_CACHE_KEY, help=f"Plugin runtime cacheKey (default: {DEFAULT_COLAB_CACHE_KEY})")
+    p_colab_deploy.add_argument("--runtime-spec-hash", default=DEFAULT_COLAB_RUNTIME_SPEC_HASH, help=f"Plugin runtimeSpecHash (default: {DEFAULT_COLAB_RUNTIME_SPEC_HASH})")
+    p_colab_deploy.add_argument("--release-hash", default=DEFAULT_COLAB_RELEASE_HASH, help=f"Plugin release hash (default: {DEFAULT_COLAB_RELEASE_HASH})")
+    p_colab_deploy.add_argument("--plugin-version", default=DEFAULT_COLAB_PLUGIN_VERSION, help=f"Plugin version (default: {DEFAULT_COLAB_PLUGIN_VERSION})")
+    p_colab_deploy.add_argument("--workspace-dir", default=DEFAULT_COLAB_WORKSPACE_DIR, help=f"Remote workspace dir for download_models (default: {DEFAULT_COLAB_WORKSPACE_DIR})")
+    p_colab_deploy.add_argument("--no-create", action="store_true", help="Reuse an existing Colab session")
+    p_colab_deploy.add_argument("--skip-models", action="store_true", help="Skip invoking download_models after startup")
+
+    p_colab_tunnel = colab_sub.add_parser(
+        "tunnel",
+        help="Open a single SSH port-forward tunnel to a running Colab session",
+    )
+    p_colab_tunnel.add_argument("-s", "--session", default=DEFAULT_COLAB_SESSION, help=f"Colab session name (default: {DEFAULT_COLAB_SESSION})")
+    p_colab_tunnel.add_argument("-p", "--port", type=int, default=8203, help="Local and remote mcp-proxy port (default: 8203)")
+    p_colab_tunnel.add_argument("-i", "--identity", dest="ssh_key", default=DEFAULT_COLAB_SSH_KEY, help=f"SSH private key path (default: {DEFAULT_COLAB_SSH_KEY})")
+
+    colab_sub.add_parser("status", help="Show active Colab sessions and compute-unit usage")
+
+    p_colab_stop = colab_sub.add_parser("stop", help="Stop a Colab session to end billing")
+    p_colab_stop.add_argument("-s", "--session", default=DEFAULT_COLAB_SESSION, help=f"Colab session name (default: {DEFAULT_COLAB_SESSION})")
+    p_colab_stop.add_argument("--all", action="store_true", dest="stop_all", help="Stop all active Colab sessions")
 
     return parser
 
@@ -1381,6 +1437,34 @@ def _cmd_config(ns: argparse.Namespace) -> int:
     raise ConfigError(f"Unknown config action: {action}")
 
 
+def _cmd_colab(ns: argparse.Namespace) -> int:
+    action = ns.colab_action or "status"
+    if action == "status":
+        return show_status()
+    if action == "stop":
+        return stop_session(session=None if ns.stop_all else ns.session, stop_all=ns.stop_all)
+    if action == "tunnel":
+        return run_tunnel(session=ns.session, port=ns.port, ssh_key=ns.ssh_key)
+    if action == "deploy":
+        config = ColabDeployConfig(
+            session=ns.session,
+            gpu=ns.gpu,
+            plugin=ns.plugin,
+            port=ns.port,
+            ssh_key=ns.ssh_key,
+            release_archive=ns.release_archive,
+            cache_key=ns.cache_key,
+            runtime_spec_hash=ns.runtime_spec_hash,
+            release_hash=ns.release_hash,
+            plugin_version=ns.plugin_version,
+            workspace_dir=ns.workspace_dir,
+            create_session=not ns.no_create,
+            download_models=not ns.skip_models,
+        )
+        return deploy_to_colab(config)
+    raise ColabError(f"Unknown colab action: {action}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -1435,12 +1519,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_snippet(ns)
         if ns.command == "config":
             return _cmd_config(ns)
+        if ns.command == "colab":
+            return _cmd_colab(ns)
         parser.print_help()
         return 2
     except (ConfigError, UnknownPluginError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    except (MCPError, BridgeError, ArtifactError) as exc:
+    except (MCPError, BridgeError, ArtifactError, ColabError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

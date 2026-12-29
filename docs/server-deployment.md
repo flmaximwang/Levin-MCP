@@ -237,3 +237,30 @@ systemctl --user restart 'levin-mcp-http@*.service'
    或提供外部预计算好的 MSA 文件。
 4. **`molprobity` 含 DNA 结构的上游问题**：
    `cctbx-base 2025.11` 的 `clashscore2.decode_atom_string` 在处理含 DNA 的结构（如 `1BC8` 原始复合物）时会触发 15 字符原子串 `IndexError`；对纯蛋白链分析正常。
+
+---
+
+## 8. 在 Google Colab 上临时部署（无 `systemd`）
+
+可通过 `google-colab-cli`（`uv tool install google-colab-cli`）在 Colab GPU 会话上按需部署单个插件（已用 `protenix-v2` 实测通过），推荐使用内置子命令 `levin-mcp colab`：
+
+```bash
+# 1. 一键部署（仅上传 ~1.4 MB 插件壳，venv/上游源码/模型权重全部在 Colab 会话内拉取）
+levin-mcp colab deploy protenix-v2 --session levin-protenix --gpu G4 \
+  --release-archive /path/to/protenix-v2-release.tar.gz
+
+# 2. 启动单条 SSH 端口转发隧道（另一个终端可运行 levin-mcp serve/check --host 127.0.0.1）
+levin-mcp colab tunnel -s levin-protenix -p 8203
+
+# 3. 查看状态 / 用完停机释放计费实例
+levin-mcp colab status
+levin-mcp colab stop -s levin-protenix
+```
+
+仓库中也保留了等价的独立脚本 `deploy/colab-setup.sh` 与 `deploy/colab-tunnel.sh`。
+
+实测注意事项：
+- **无 `systemd --user`**：通过 `nohup env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy mcp-proxy ... --pass-environment` 后台启动，保持与 systemd 模板相同的环境变量语义。
+- **单 SSH 连接限制（HTTP 429）**：Colab 每个 runtime 同时只允许 1 个 `colab ssh` 连接；控制面操作使用 `colab exec`，数据面/端口转发独占 1 条 `colab ssh --proxy-mode --force`。
+- **GPU 选择**：`protenix-v2` 使用的 `torch 2.8.0+cu128` 同时支持 `T4`（`sm_75`，低成本验证）与 `G4`（`sm_120`，96 GB 显存，推荐生产）。
+- **端口参数确认**：`colab tunnel` 转发 `127.0.0.1:8203`，天然命中 `--allowed-host 127.0.0.1:*`。
