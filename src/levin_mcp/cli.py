@@ -33,6 +33,21 @@ from .artifacts import (
     safe_local_relpath,
     status_via_ssh,
 )
+from .autodl import (
+    AutoDLClient,
+    AutoDLDeployConfig,
+    AutoDLError,
+    DEFAULT_AUTODL_API_BASE,
+    DEFAULT_AUTODL_ENV_ROOT,
+    DEFAULT_AUTODL_MODEL_CACHE_ROOT,
+    DEFAULT_AUTODL_SSH_USER,
+    DEFAULT_AUTODL_TOKEN_ENV,
+    DEFAULT_AUTODL_WORKSPACE_DIR,
+    deploy_to_autodl,
+    resolve_autodl_token,
+    run_autodl_tunnel,
+    show_balance_and_status,
+)
 from .bridge import BridgeError, exec_bridge
 from .colab import (
     ColabDeployConfig,
@@ -68,7 +83,7 @@ from .config import (
 from .plugins import PLUGIN_BY_NAME, UnknownPluginError
 from .rpc import MCPError, MCPHttpClient, extract_tool_payload
 
-SUBCOMMANDS = {"serve", "list", "check", "tools", "call", "pull", "push", "status", "serve-artifacts", "snippet", "config", "colab"}
+SUBCOMMANDS = {"serve", "list", "check", "tools", "call", "pull", "push", "status", "serve-artifacts", "snippet", "config", "colab", "autodl"}
 DEFAULT_STATUS_TOOL = "predict_structure_status"
 DEFAULT_JOB_ID_KEY = "job_id"
 
@@ -518,6 +533,92 @@ def build_parser() -> argparse.ArgumentParser:
     p_colab_stop = colab_sub.add_parser("stop", help="Stop a Colab session to end billing")
     p_colab_stop.add_argument("-s", "--session", default=DEFAULT_COLAB_SESSION, help=f"Colab session name (default: {DEFAULT_COLAB_SESSION})")
     p_colab_stop.add_argument("--all", action="store_true", dest="stop_all", help="Stop all active Colab sessions")
+
+    # autodl
+    p_autodl = subparsers.add_parser(
+        "autodl",
+        help="Manage AutoDL Pro instances via OpenAPI and deploy plugins over native SSH",
+    )
+    autodl_sub = p_autodl.add_subparsers(dest="autodl_action", metavar="<action>")
+
+    def _add_autodl_api_flags(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--token-env", default=DEFAULT_AUTODL_TOKEN_ENV, help=f"Env var holding AutoDL developer token (default: {DEFAULT_AUTODL_TOKEN_ENV})")
+        sp.add_argument("--api-base", default=DEFAULT_AUTODL_API_BASE, help=f"AutoDL OpenAPI base URL (default: {DEFAULT_AUTODL_API_BASE})")
+
+    p_ad_status = autodl_sub.add_parser("status", help="Show AutoDL balance and Pro instances")
+    _add_autodl_api_flags(p_ad_status)
+    p_ad_status.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_ad_list = autodl_sub.add_parser("list", help="List AutoDL Pro instances")
+    _add_autodl_api_flags(p_ad_list)
+    p_ad_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_ad_create = autodl_sub.add_parser("create", help="Create a new AutoDL Pro instance")
+    _add_autodl_api_flags(p_ad_create)
+    p_ad_create.add_argument("--gpu-spec", required=True, help="AutoDL gpu_spec_uuid")
+    p_ad_create.add_argument("--app", required=True, help="AutoDL application_uuid")
+    p_ad_create.add_argument("--app-version", default="latest", help="Application version (default: latest)")
+    p_ad_create.add_argument("--gpu-amount", type=int, default=1, help="Number of GPUs (1-4, default: 1)")
+    p_ad_create.add_argument("--expand-disk", type=int, default=0, help="Expand system disk by GB (0-500, default: 0)")
+    p_ad_create.add_argument("--dc", action="append", default=[], dest="data_centers", help="Preferred data center (repeatable, e.g. westDC3)")
+    p_ad_create.add_argument("--name", default="", help="Optional instance name")
+    p_ad_create.add_argument("--start-command", default="", help="Optional startup command")
+
+    p_ad_start = autodl_sub.add_parser("start", help="Power on an AutoDL Pro instance")
+    _add_autodl_api_flags(p_ad_start)
+    p_ad_start.add_argument("instance_uuid", help="AutoDL Pro instance UUID")
+    p_ad_start.add_argument("--payload", default="gpu", help="Power-on mode (default: gpu)")
+    p_ad_start.add_argument("--start-command", default="", help="Optional startup command override")
+
+    p_ad_stop = autodl_sub.add_parser("stop", help="Power off an AutoDL Pro instance")
+    _add_autodl_api_flags(p_ad_stop)
+    p_ad_stop.add_argument("instance_uuid", help="AutoDL Pro instance UUID")
+
+    p_ad_rel = autodl_sub.add_parser("release", help="Release an AutoDL Pro instance (must be stopped first)")
+    _add_autodl_api_flags(p_ad_rel)
+    p_ad_rel.add_argument("instance_uuid", help="AutoDL Pro instance UUID")
+    p_ad_rel.add_argument("--stop-first", action="store_true", help="Call power_off before releasing")
+
+    p_ad_ssh = autodl_sub.add_parser("ssh-info", help="Fetch SSH connection info for an AutoDL Pro instance")
+    _add_autodl_api_flags(p_ad_ssh)
+    p_ad_ssh.add_argument("instance_uuid", help="AutoDL Pro instance UUID")
+    p_ad_ssh.add_argument("--show-password", action="store_true", help="Include root_password in output")
+    p_ad_ssh.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_ad_deploy = autodl_sub.add_parser(
+        "deploy",
+        help="Deploy a Levin MCP plugin onto an AutoDL container (defaults to /root/autodl-tmp)",
+    )
+    _add_autodl_api_flags(p_ad_deploy)
+    p_ad_deploy.add_argument("plugin", help="Plugin ID (e.g. protenix-v2, alphafold3)")
+    p_ad_deploy.add_argument("--instance", dest="instance_uuid", default="", help="AutoDL Pro instance UUID (auto-resolves SSH)")
+    p_ad_deploy.add_argument("--ssh-host", default="", help="Explicit SSH host (bypasses OpenAPI lookup)")
+    p_ad_deploy.add_argument("--ssh-port", type=int, help="Explicit SSH port")
+    p_ad_deploy.add_argument("--ssh-user", default=DEFAULT_AUTODL_SSH_USER, help=f"SSH user (default: {DEFAULT_AUTODL_SSH_USER})")
+    p_ad_deploy.add_argument("-i", "--identity", dest="ssh_key", default="", help="SSH private key path")
+    p_ad_deploy.add_argument("-p", "--port", type=int, help="Override mcp-proxy TCP port")
+    p_ad_deploy.add_argument("--release-archive", required=True, help="Path to plugin release tarball (.tar.gz)")
+    p_ad_deploy.add_argument("--env-root", default=DEFAULT_AUTODL_ENV_ROOT, help=f"Remote plugin venv root (default: {DEFAULT_AUTODL_ENV_ROOT})")
+    p_ad_deploy.add_argument("--model-cache-root", default=DEFAULT_AUTODL_MODEL_CACHE_ROOT, help=f"Remote model cache root (default: {DEFAULT_AUTODL_MODEL_CACHE_ROOT})")
+    p_ad_deploy.add_argument("--workspace-dir", default=DEFAULT_AUTODL_WORKSPACE_DIR, help=f"Remote workspace dir (default: {DEFAULT_AUTODL_WORKSPACE_DIR})")
+    p_ad_deploy.add_argument("--cache-key", default="", help="Override plugin runtime cacheKey")
+    p_ad_deploy.add_argument("--runtime-spec-hash", default="", help="Override plugin runtimeSpecHash")
+    p_ad_deploy.add_argument("--release-hash", default="", help="Override plugin release hash")
+    p_ad_deploy.add_argument("--plugin-version", default="", help="Override plugin version")
+    p_ad_deploy.add_argument("--model-file", action="append", default=[], dest="model_files", help="Local model file to stream over SSH (repeatable)")
+    p_ad_deploy.add_argument("--model-dir", default="", help="Local model directory to stream via tar-over-SSH")
+    p_ad_deploy.add_argument("--model-archive", default="", help="Local model archive to stream and extract")
+    p_ad_deploy.add_argument("--model-subdir", default="", help="Optional relative subdirectory inside model cache")
+    p_ad_deploy.add_argument("--skip-models", action="store_true", help="Skip invoking download_models after startup")
+
+    p_ad_tun = autodl_sub.add_parser("tunnel", help="Open a native SSH port-forward tunnel (supports multiple -p)")
+    _add_autodl_api_flags(p_ad_tun)
+    p_ad_tun.add_argument("--instance", dest="instance_uuid", default="", help="AutoDL Pro instance UUID")
+    p_ad_tun.add_argument("--ssh-host", default="", help="Explicit SSH host")
+    p_ad_tun.add_argument("--ssh-port", type=int, help="Explicit SSH port")
+    p_ad_tun.add_argument("--ssh-user", default=DEFAULT_AUTODL_SSH_USER, help=f"SSH user (default: {DEFAULT_AUTODL_SSH_USER})")
+    p_ad_tun.add_argument("-i", "--identity", dest="ssh_key", default="", help="SSH private key path")
+    p_ad_tun.add_argument("-p", "--port", action="append", type=int, dest="ports", help="Port to forward (repeatable, default: 8203)")
 
     return parser
 
@@ -1492,6 +1593,110 @@ def _cmd_colab(ns: argparse.Namespace) -> int:
     raise ColabError(f"Unknown colab action: {action}")
 
 
+def _cmd_autodl(ns: argparse.Namespace) -> int:
+    action = ns.autodl_action or "status"
+    if action in ("status", "list"):
+        if action == "list":
+            client = AutoDLClient(resolve_autodl_token(ns.token_env), api_base=ns.api_base)
+            instances = client.list_instances()
+            if ns.as_json:
+                print(json.dumps(instances, ensure_ascii=False, indent=2))
+                return 0
+            if not instances:
+                print("No Pro instances found.")
+                return 0
+            print(f"{'INSTANCE_UUID':20s} {'STATUS':12s} {'GPU':16s} {'NAME'}")
+            print("-" * 72)
+            for item in instances:
+                uid = str(item.get("instance_uuid") or item.get("uuid") or "")
+                st = str(item.get("status") or "")
+                gpu = str(item.get("gpu_spec_uuid") or item.get("gpu_name") or "")
+                name = str(item.get("instance_name") or item.get("name") or "")
+                print(f"{uid:20s} {st:12s} {gpu:16s} {name}")
+            return 0
+        return show_balance_and_status(token_env=ns.token_env, api_base=ns.api_base, as_json=ns.as_json)
+    if action == "create":
+        client = AutoDLClient(resolve_autodl_token(ns.token_env), api_base=ns.api_base)
+        uid = client.create_instance(
+            gpu_spec_uuid=ns.gpu_spec,
+            application_uuid=ns.app,
+            application_version=ns.app_version,
+            req_gpu_amount=ns.gpu_amount,
+            expand_system_disk_by_gb=ns.expand_disk,
+            data_center_list=list(ns.data_centers or []) or None,
+            instance_name=ns.name,
+            start_command=ns.start_command,
+        )
+        print(uid)
+        return 0
+    if action == "start":
+        client = AutoDLClient(resolve_autodl_token(ns.token_env), api_base=ns.api_base)
+        client.power_on(ns.instance_uuid, payload=ns.payload, start_command=ns.start_command)
+        print(f"Started {ns.instance_uuid}")
+        return 0
+    if action == "stop":
+        client = AutoDLClient(resolve_autodl_token(ns.token_env), api_base=ns.api_base)
+        client.power_off(ns.instance_uuid)
+        print(f"Stopped {ns.instance_uuid}")
+        return 0
+    if action == "release":
+        client = AutoDLClient(resolve_autodl_token(ns.token_env), api_base=ns.api_base)
+        if ns.stop_first:
+            client.power_off(ns.instance_uuid)
+        client.release(ns.instance_uuid)
+        print(f"Released {ns.instance_uuid}")
+        return 0
+    if action == "ssh-info":
+        client = AutoDLClient(resolve_autodl_token(ns.token_env), api_base=ns.api_base)
+        info = client.get_ssh_info(ns.instance_uuid)
+        if ns.as_json:
+            print(json.dumps(info.to_dict(include_password=ns.show_password), ensure_ascii=False, indent=2))
+        else:
+            print(info.ssh_command or f"ssh -p {info.port} {info.user}@{info.host}")
+            if ns.show_password and info.root_password:
+                print(f"password: {info.root_password}")
+        return 0
+    if action == "tunnel":
+        ports = tuple(ns.ports) if ns.ports else (8203,)
+        return run_autodl_tunnel(
+            ports=ports,
+            instance_uuid=ns.instance_uuid,
+            ssh_host=ns.ssh_host,
+            ssh_port=ns.ssh_port,
+            ssh_user=ns.ssh_user,
+            ssh_key=ns.ssh_key,
+            token_env=ns.token_env,
+            api_base=ns.api_base,
+        )
+    if action == "deploy":
+        config = AutoDLDeployConfig(
+            plugin=ns.plugin,
+            port=ns.port,
+            release_archive=ns.release_archive,
+            instance_uuid=ns.instance_uuid,
+            ssh_host=ns.ssh_host,
+            ssh_port=ns.ssh_port,
+            ssh_user=ns.ssh_user,
+            ssh_key=ns.ssh_key,
+            env_root=ns.env_root,
+            model_cache_root=ns.model_cache_root,
+            workspace_dir=ns.workspace_dir,
+            cache_key=ns.cache_key,
+            runtime_spec_hash=ns.runtime_spec_hash,
+            release_hash=ns.release_hash,
+            plugin_version=ns.plugin_version,
+            download_models=not ns.skip_models,
+            model_files=tuple(ns.model_files or ()),
+            model_dir=ns.model_dir,
+            model_archive=ns.model_archive,
+            model_subdir=ns.model_subdir,
+            token_env=ns.token_env,
+            api_base=ns.api_base,
+        )
+        return deploy_to_autodl(config)
+    raise AutoDLError(f"Unknown autodl action: {action}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -1548,12 +1753,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_config(ns)
         if ns.command == "colab":
             return _cmd_colab(ns)
+        if ns.command == "autodl":
+            return _cmd_autodl(ns)
         parser.print_help()
         return 2
     except (ConfigError, UnknownPluginError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    except (MCPError, BridgeError, ArtifactError, ColabError) as exc:
+    except (MCPError, BridgeError, ArtifactError, ColabError, AutoDLError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

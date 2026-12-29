@@ -274,7 +274,14 @@ def build_ssh_exec_command(
     return [*base, f"root@colab-{session}", remote_cmd]
 
 
-def build_remote_install_script(config: ColabDeployConfig, meta: ReleaseMetadata | None = None) -> str:
+def build_remote_install_script(
+    config: ColabDeployConfig,
+    meta: ReleaseMetadata | None = None,
+    *,
+    env_root: str = "$HOME/.levin/plugins/envs",
+    model_cache_root: str = "$HOME/.levin/plugins/models",
+    archive_remote_path: str | None = None,
+) -> str:
     """Generate the bash script run over SSH to install the plugin runtime and start mcp-proxy.
 
     Reads runtime key, Python version, pip packages, and setup steps dynamically from
@@ -294,6 +301,7 @@ def build_remote_install_script(config: ColabDeployConfig, meta: ReleaseMetadata
     ver_q = shlex.quote(plugin_version)
     entry_q = shlex.quote(entry)
     workspace_q = shlex.quote(config.workspace_dir)
+    archive_expr = shlex.quote(archive_remote_path) if archive_remote_path else '"/content/${PLUGIN_ID}-release.tar.gz"'
 
     return f"""set -euo pipefail
 PLUGIN_ID={plugin_q}
@@ -304,11 +312,11 @@ EXPLICIT_VERSION={ver_q}
 MCP_ENTRY={entry_q}
 MCP_PROXY_PORT={port}
 WORKSPACE_DIR={workspace_q}
-ARCHIVE="/content/${{PLUGIN_ID}}-release.tar.gz"
+ARCHIVE={archive_expr}
 
-PLUGIN_BASE="$HOME/.levin/plugins/envs/${{PLUGIN_ID}}/${{CACHE_KEY}}/${{SPEC_HASH}}"
+PLUGIN_BASE="{env_root}/${{PLUGIN_ID}}/${{CACHE_KEY}}/${{SPEC_HASH}}"
 RUNTIME_DATA="$PLUGIN_BASE/runtime-data"
-MODEL_CACHE="$HOME/.levin/plugins/models/${{PLUGIN_ID}}/.cache"
+MODEL_CACHE="{model_cache_root}/${{PLUGIN_ID}}/.cache"
 PY="$PLUGIN_BASE/venv/bin/python"
 ENV_FILE="$HOME/.config/levin-mcp-http/${{PLUGIN_ID}}.env"
 LOG_FILE="$HOME/.config/levin-mcp-http/${{PLUGIN_ID}}.log"

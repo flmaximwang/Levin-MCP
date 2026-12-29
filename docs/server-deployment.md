@@ -276,3 +276,37 @@ levin-mcp colab stop -s levin-protenix
 - **自动适配插件差异**：`levin-mcp colab deploy` 自动从 tarball 内 `.levin-plugin/plugin.json` 解析版本号、runtime key（含 `molprobity` / `pyrosetta`）、Python 版本（3.11 / 3.12）、依赖清单（0 pip 包如 `gromacs` 自动跳过）和全部 `install.steps`，并自动跳过不含 `download_models` 的插件（如 `gromacs`、`thermompnn`、`molprobity`、`pyrosetta`）。
 - **GPU 选择**：`protenix-v2` 等 `torch 2.8.0+cu128` 插件同时支持 `T4`（`sm_75`，低成本验证）与 `G4`（`sm_120`，96 GB 显存，推荐生产）。
 - **已实测通过插件**（Colab T4，全部 `STATUS: PASS`）：`proteinmpnn`（8201, 18 tools）、`ligandmpnn`（8202, 14 tools）、`protenix-v2`（8203, 8 tools）、`gromacs`（8205, 20 tools, micromamba CUDA）、`thermompnn`（8208, 8 tools）、`alphafold3`（8210, 8 tools, 本地 SSH 流式上传 `af3.bin.zst` + 原地 SHA-256 核验）。
+
+---
+
+## 9. 在 AutoDL 上按需部署（官方 OpenAPI + 原生 SSH）
+
+`levin-mcp autodl` 直接对接 AutoDL 官方 OpenAPI（`https://api.autodl.com`，仅需 `export AUTODL_TOKEN=<开发者Token>`，零额外依赖）并复用原生 SSH 部署逻辑。为避开 AutoDL 私有镜像 **30 GB 免费上限**，默认把插件 venv、模型缓存与工作目录全部放在数据盘 **`/root/autodl-tmp`**（也可改到文件存储 `/root/autodl-fs`）：
+
+```bash
+export AUTODL_TOKEN="<AutoDL 控制台 → 设置 → 开发者 Token>"
+
+# 1. 查看余额与 Pro 实例 / 启停 / 释放
+levin-mcp autodl status
+levin-mcp autodl create --gpu-spec <gpu_spec_uuid> --app <app_uuid> --dc westDC3
+levin-mcp autodl start <pro-uuid>
+levin-mcp autodl stop <pro-uuid>
+levin-mcp autodl release <pro-uuid> --stop-first
+
+# 2. 部署插件（自动通过 OpenAPI 解析 SSH 地址；也可直接传 --ssh-host/--ssh-port 跳过 API）
+levin-mcp autodl deploy protenix-v2 --instance <pro-uuid> \
+  --release-archive /path/to/protenix-v2-release.tar.gz
+
+# 2b. 上传本地非开源权重（如 AlphaFold 3 的 af3.bin.zst）并放到文件存储/数据盘
+levin-mcp autodl deploy alphafold3 --instance <pro-uuid> \
+  --release-archive /path/to/alphafold3-release.tar.gz \
+  --model-cache-root /root/autodl-fs/levin-models \
+  --model-file /path/to/af3.bin.zst
+
+# 3. 原生 SSH 端口转发（无 Colab 单连接限制，支持一次转发多个 -p）
+levin-mcp autodl tunnel --instance <pro-uuid> -p 8203 -p 8210
+```
+
+> 说明：
+> - **必须使用主账号开发者 Token**（实测子账号 Token 即使开通了「容器实例 Pro」权限，调用 `/api/v1/dev/*` 仍返回 `AuthorizeFailed: 登录超时，请重新登录`）。
+> - AutoDL 私有镜像仅建议保留轻量基础环境（Python 3.11/3.12、`uv`、`mcp-proxy`）；`--env-root`、`--model-cache-root` 与 `--workspace-dir` 均指向数据盘/文件存储，不占用镜像体积。
