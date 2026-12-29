@@ -286,9 +286,10 @@ levin-mcp colab stop -s levin-protenix
 ```bash
 export AUTODL_TOKEN="<AutoDL 控制台 → 设置 → 开发者 Token>"
 
-# 1. 查看余额与 Pro 实例 / 启停 / 释放
+# 1. 查看余额 / 私有镜像 / Pro 实例 / 启停 / 释放
 levin-mcp autodl status
-levin-mcp autodl create --gpu-spec <gpu_spec_uuid> --app <app_uuid> --dc westDC3
+levin-mcp autodl images
+levin-mcp autodl create --gpu-spec pro6000-p --image base-image-ec1e9vdbd3 --cuda-from 128 --name levin-protenix
 levin-mcp autodl start <pro-uuid>
 levin-mcp autodl stop <pro-uuid>
 levin-mcp autodl release <pro-uuid> --stop-first

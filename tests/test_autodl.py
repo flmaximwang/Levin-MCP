@@ -128,20 +128,82 @@ class AutoDLHelpersTests(unittest.TestCase):
         self.assertEqual(cfg.model_files, ("/tmp/af3.bin.zst",))
         self.assertFalse(cfg.download_models)
 
+    def test_client_create_instance_sends_image_uuid_and_cuda_from(self) -> None:
+        client = AutoDLClient("tok")
+        with mock.patch.object(client, "_post", return_value={"code": "Success", "data": "pro-img"}) as mocked:
+            uid = client.create_instance(
+                gpu_spec_uuid="pro6000-p",
+                image_uuid="base-image-ec1e9vdbd3",
+                cuda_v_from=128,
+                instance_name="levin-protenix-p1000",
+            )
+        self.assertEqual(uid, "pro-img")
+        mocked.assert_called_once_with(
+            "/api/v1/dev/instance/pro/create",
+            {
+                "req_gpu_amount": 1,
+                "expand_system_disk_by_gb": 0,
+                "gpu_spec_uuid": "pro6000-p",
+                "image_uuid": "base-image-ec1e9vdbd3",
+                "cuda_v_from": 128,
+                "instance_name": "levin-protenix-p1000",
+            },
+        )
+        with self.assertRaises(AutoDLError):
+            client.create_instance(gpu_spec_uuid="pro6000-p")
+
+    def test_client_get_snapshot_uses_get_method(self) -> None:
+        client = AutoDLClient("tok")
+        with mock.patch.object(
+            client,
+            "_request",
+            return_value={"code": "Success", "data": {"status": "running"}},
+        ) as mocked:
+            snap = client.get_snapshot("pro-abc")
+        mocked.assert_called_once_with("GET", "/api/v1/dev/instance/pro/snapshot", {"instance_uuid": "pro-abc"})
+        self.assertEqual(snap["status"], "running")
+
     def test_cli_autodl_create_and_power_ops(self) -> None:
         fake_client = mock.MagicMock()
         fake_client.create_instance.return_value = "pro-new"
+        fake_client.list_private_images.return_value = [{"image_uuid": "image-123", "image_name": "levin-base"}]
         with mock.patch.object(cli, "resolve_autodl_token", return_value="tok"), mock.patch.object(
             cli, "AutoDLClient", return_value=fake_client
         ):
+            self.assertEqual(cli.main(["autodl", "images"]), 0)
             self.assertEqual(
-                cli.main(["autodl", "create", "--gpu-spec", "pro6000-p", "--app", "app-1", "--dc", "westDC3"]),
+                cli.main(
+                    [
+                        "autodl",
+                        "create",
+                        "--gpu-spec",
+                        "pro6000-p",
+                        "--image",
+                        "base-image-ec1e9vdbd3",
+                        "--cuda-from",
+                        "128",
+                        "--dc",
+                        "westDC3",
+                    ]
+                ),
                 0,
             )
             self.assertEqual(cli.main(["autodl", "start", "pro-new"]), 0)
             self.assertEqual(cli.main(["autodl", "stop", "pro-new"]), 0)
             self.assertEqual(cli.main(["autodl", "release", "pro-new", "--stop-first"]), 0)
-        fake_client.create_instance.assert_called_once()
+        fake_client.list_private_images.assert_called_once()
+        fake_client.create_instance.assert_called_once_with(
+            gpu_spec_uuid="pro6000-p",
+            image_uuid="base-image-ec1e9vdbd3",
+            cuda_v_from=128,
+            application_uuid="",
+            application_version="latest",
+            req_gpu_amount=1,
+            expand_system_disk_by_gb=0,
+            data_center_list=["westDC3"],
+            instance_name="",
+            start_command="",
+        )
         fake_client.power_on.assert_called_once_with("pro-new", payload="gpu", start_command="")
         self.assertEqual(fake_client.power_off.call_count, 2)
         fake_client.release.assert_called_once_with("pro-new")

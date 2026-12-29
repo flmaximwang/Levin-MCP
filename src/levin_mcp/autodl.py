@@ -168,19 +168,16 @@ class AutoDLClient:
         self.api_base = api_base.rstrip("/")
         self.timeout = timeout
 
-    def _post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{self.api_base}{path}"
-        data = json.dumps(body or {}).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            method="POST",
-            headers={
-                "Authorization": self.token,
-                "Content-Type": "application/json",
-                "User-Agent": "levin-mcp-autodl/1.0",
-            },
-        )
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {
+            "Authorization": self.token,
+            "User-Agent": "levin-mcp-autodl/1.0",
+        }
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
@@ -199,6 +196,9 @@ class AutoDLClient:
         if payload.get("code") not in (None, "Success", 0):
             raise AutoDLError(f"AutoDL API error ({payload.get('code')}): {payload.get('msg') or payload}")
         return payload
+
+    def _post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._request("POST", path, body or {})
 
     def get_balance(self) -> dict[str, Any]:
         """Call ``POST /api/v1/dev/wallet/balance`` (values divided by 1000 -> CNY)."""
@@ -229,9 +229,25 @@ class AutoDLClient:
                     return [item for item in val if isinstance(item, dict)]
         return []
 
+    def list_private_images(self, *, page_index: int = 1, page_size: int = 20) -> list[dict[str, Any]]:
+        """Call ``POST /api/v1/dev/image/private/list``."""
+        resp = self._post(
+            "/api/v1/dev/image/private/list",
+            {"page_index": page_index, "page_size": page_size},
+        )
+        data = resp.get("data")
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        if isinstance(data, dict):
+            for key in ("list", "items", "images"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return [item for item in val if isinstance(item, dict)]
+        return []
+
     def get_snapshot(self, instance_uuid: str) -> dict[str, Any]:
-        """Call ``POST /api/v1/dev/instance/pro/snapshot``."""
-        resp = self._post("/api/v1/dev/instance/pro/snapshot", {"instance_uuid": instance_uuid})
+        """Call ``GET /api/v1/dev/instance/pro/snapshot``."""
+        resp = self._request("GET", "/api/v1/dev/instance/pro/snapshot", {"instance_uuid": instance_uuid})
         data = resp.get("data")
         return data if isinstance(data, dict) else {}
 
@@ -268,7 +284,9 @@ class AutoDLClient:
         self,
         *,
         gpu_spec_uuid: str,
-        application_uuid: str,
+        image_uuid: str = "",
+        cuda_v_from: int = 128,
+        application_uuid: str = "",
         application_version: str = "latest",
         req_gpu_amount: int = 1,
         expand_system_disk_by_gb: int = 0,
@@ -276,14 +294,25 @@ class AutoDLClient:
         instance_name: str = "",
         start_command: str = "",
     ) -> str:
-        """Call ``POST /api/v1/dev/instance/pro/create`` and return the new ``instance_uuid``."""
+        """Call ``POST /api/v1/dev/instance/pro/create`` and return the new ``instance_uuid``.
+
+        AutoDL container Pro API expects ``image_uuid`` + ``cuda_v_from`` (e.g. ``128`` for
+        CUDA >= 12.8). ``application_uuid`` + ``application_version`` are retained only for
+        ``autodl.art`` application-instance payloads.
+        """
+        if bool(image_uuid) == bool(application_uuid):
+            raise AutoDLError("Specify exactly one of image_uuid or application_uuid.")
         body: dict[str, Any] = {
             "req_gpu_amount": req_gpu_amount,
             "expand_system_disk_by_gb": expand_system_disk_by_gb,
             "gpu_spec_uuid": gpu_spec_uuid,
-            "application_uuid": application_uuid,
-            "application_version": application_version,
         }
+        if image_uuid:
+            body["image_uuid"] = image_uuid
+            body["cuda_v_from"] = cuda_v_from
+        else:
+            body["application_uuid"] = application_uuid
+            body["application_version"] = application_version
         if data_center_list:
             body["data_center_list"] = data_center_list
         if instance_name:

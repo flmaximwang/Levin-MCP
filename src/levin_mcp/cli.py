@@ -553,11 +553,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_autodl_api_flags(p_ad_list)
     p_ad_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
+    p_ad_images = autodl_sub.add_parser("images", help="List private AutoDL images")
+    _add_autodl_api_flags(p_ad_images)
+    p_ad_images.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
     p_ad_create = autodl_sub.add_parser("create", help="Create a new AutoDL Pro instance")
     _add_autodl_api_flags(p_ad_create)
-    p_ad_create.add_argument("--gpu-spec", required=True, help="AutoDL gpu_spec_uuid")
-    p_ad_create.add_argument("--app", required=True, help="AutoDL application_uuid")
-    p_ad_create.add_argument("--app-version", default="latest", help="Application version (default: latest)")
+    p_ad_create.add_argument("--gpu-spec", required=True, help="AutoDL gpu_spec_uuid (e.g. pro6000-p)")
+    p_ad_img_group = p_ad_create.add_mutually_exclusive_group(required=True)
+    p_ad_img_group.add_argument("--image", dest="image_uuid", default="", help="AutoDL image_uuid (e.g. base-image-ec1e9vdbd3)")
+    p_ad_img_group.add_argument("--app", dest="app_uuid", default="", help="AutoDL.art application_uuid (for app instances)")
+    p_ad_create.add_argument("--cuda-from", type=int, default=128, help="Minimum host CUDA version for --image (e.g. 128 for CUDA >= 12.8, default: 128)")
+    p_ad_create.add_argument("--app-version", default="latest", help="Application version for --app (default: latest)")
     p_ad_create.add_argument("--gpu-amount", type=int, default=1, help="Number of GPUs (1-4, default: 1)")
     p_ad_create.add_argument("--expand-disk", type=int, default=0, help="Expand system disk by GB (0-500, default: 0)")
     p_ad_create.add_argument("--dc", action="append", default=[], dest="data_centers", help="Preferred data center (repeatable, e.g. westDC3)")
@@ -1615,11 +1622,29 @@ def _cmd_autodl(ns: argparse.Namespace) -> int:
                 print(f"{uid:20s} {st:12s} {gpu:16s} {name}")
             return 0
         return show_balance_and_status(token_env=ns.token_env, api_base=ns.api_base, as_json=ns.as_json)
+    if action == "images":
+        client = AutoDLClient(resolve_autodl_token(ns.token_env), api_base=ns.api_base)
+        images = client.list_private_images()
+        if ns.as_json:
+            print(json.dumps(images, ensure_ascii=False, indent=2))
+            return 0
+        if not images:
+            print("No private images found.")
+            return 0
+        print(f"{'IMAGE_UUID':24s} {'NAME'}")
+        print("-" * 60)
+        for item in images:
+            uid = str(item.get("image_uuid") or item.get("uuid") or "")
+            name = str(item.get("image_name") or item.get("name") or "")
+            print(f"{uid:24s} {name}")
+        return 0
     if action == "create":
         client = AutoDLClient(resolve_autodl_token(ns.token_env), api_base=ns.api_base)
         uid = client.create_instance(
             gpu_spec_uuid=ns.gpu_spec,
-            application_uuid=ns.app,
+            image_uuid=ns.image_uuid,
+            cuda_v_from=ns.cuda_from,
+            application_uuid=ns.app_uuid,
             application_version=ns.app_version,
             req_gpu_amount=ns.gpu_amount,
             expand_system_disk_by_gb=ns.expand_disk,
