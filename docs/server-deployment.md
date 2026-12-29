@@ -312,5 +312,8 @@ levin-mcp autodl tunnel --instance <pro-uuid> -p 8203 -p 8210
 > 说明：
 > - **必须使用主账号开发者 Token**（实测子账号 Token 即使开通了「容器实例 Pro」权限，调用 `/api/v1/dev/*` 仍返回 `AuthorizeFailed: 登录超时，请重新登录`）。
 > - **国内源与 Python 默认行为**：AutoDL 已停用 `/etc/network_turbo`，`levin-mcp autodl deploy` 默认使用清华 PyPI（`--pypi-index`）、`https://hf-mirror.com`（`--hf-endpoint`）、`UV_PYTHON_DOWNLOADS=never`（复用容器自带 Python，避免直连超时的 `github.com`），并默认保持严格隔离 venv（`--system-site-packages` 仅按需显式开启）。
-> - **已实测通过**：RTX PRO 6000 96 GB（Blackwell `sm_120`）部署 `protenix-v2`（0.3.21）总耗时 18m26s（清华源安装依赖 10m18s + `hf-mirror.com` 下载 2.53 GB 权重约 7m），`torch 2.8.0+cu128` 覆盖 `sm_70`–`sm_120` 并通过 `setup_runtime.py` 门禁。
+> - **已实测通过**：RTX PRO 6000 96 GB（Blackwell `sm_120`）部署 `protenix-v2`（0.3.21）总耗时 18m26s（清华源安装依赖 10m18s + `hf-mirror.com` 下载 2.53 GB 权重约 7m），`torch 2.8.0+cu128` 覆盖 `sm_70`–`sm_120` 并通过 `setup_runtime.py` 门禁；后续经 `levin-mcp call` + `levin-mcp pull --via ssh` 稳定跑通 60+ 个 6-mer 构象，零报错。
+- **生产已知限制**：
+  - `protenix-v2` 上游硬编码了 `n_token <= 2560` 护栏（即使 96 GB 显存充足也会报 `protenix-v2 model does not support n_token > 2560`）。
+  - 多会话共用同一端口（如 `127.0.0.1:8203`）同时提交大任务仍无 GPU 排队锁，实测并发 `66 GB + 60 GB` 会 OOM，建议错峰提交或在提交前用 `levin-mcp status` 检查空闲显存。
 > - AutoDL 私有镜像仅建议保留轻量基础环境（Python 3.11/3.12、`uv`、`mcp-proxy`）；`--env-root`、`--model-cache-root` 与 `--workspace-dir` 均指向数据盘/文件存储，不占用镜像体积。
